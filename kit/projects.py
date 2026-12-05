@@ -219,13 +219,37 @@ def slow_gate_runs(root: Path, now: datetime | None = None) -> tuple[int, int]:
     return count, longest
 
 
+def hook_timeout_runs(root: Path, now: datetime | None = None) -> int:
+    """Сколько запусков хука за сутки оборвал предел времени `timeout` (команда с кодом None; D69)."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        lines = gate.log_path(root).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    count = 0
+    for line in lines[-2000:]:
+        try:
+            row = json.loads(line)
+            at = datetime.fromisoformat(row["at"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if row.get("mode") != "hook" or (now - at).total_seconds() > 86400:
+            continue
+        if any(isinstance(c, dict) and c.get("code") is None and c.get("seconds") for c in row.get("commands") or []):
+            count += 1
+    return count
+
+
 def gate_time_rows(root: Path, config: dict | None, now: datetime | None = None) -> list[tuple[str, str, str]]:
     """Время гейта в хуке (D51): приложение обрывает ход без вывода ~1000 с («Try again»), а хук — по своему `timeout`."""
     name, rows = root.name, []
     limits = _gate_hook_timeouts(root)
-    effective = (config.get("hook_timeout") if config.get("hook_commands") else config["timeout"]) if config else None
+    fast = bool(config and (config.get("hook_commands") or config.get("hook_scope") == "changed"))
+    effective = (config.get("hook_timeout") if fast else config["timeout"]) if config else None
     if effective and limits and effective > min(limits):
-        key = "hook_timeout_seconds" if config.get("hook_commands") else "timeout_seconds"
+        key = "hook_timeout_seconds" if fast else "timeout_seconds"
         rows.append((f"{name}: время гейта", WARN,
                      f"`{key}` гейта {effective} с больше предела хука {min(limits)} с: хук оборвёт долгий набор "
                      "раньше, чем сработает защита гейта — ускорьте набор проверок или поднимите предел хука"))
@@ -234,6 +258,12 @@ def gate_time_rows(root: Path, config: dict | None, now: datetime | None = None)
         rows.append((f"{name}: время гейта", WARN,
                      f"{count} запусков хука за сутки дольше {gate.HOOK_SLOW_SECONDS} с (макс. {longest} с): приложение обрывает ход "
                      "без вывода ~1000 с — владельцу «Try again». Ускорьте набор (параллельный запуск, быстрый набор для хука)"))
+    timeouts = hook_timeout_runs(root, now)
+    if timeouts and config and not fast:
+        rows.append((f"{name}: время гейта", WARN,
+                     f"{timeouts} запусков хука за сутки оборваны по времени, а быстрого набора нет: в `[gate]` project.toml "
+                     "задайте `hook_commands` (например, pytest без маркеров slow/timing с `--maxfail`) и `hook_timeout_seconds`; "
+                     "полный набор останется для ручного гейта и приёмки (D69)"))
     return rows
 
 
@@ -284,7 +314,29 @@ def check_project(root: Path, which=shutil.which, run=None) -> list[tuple[str, s
         rows.append((f"{name}: фиксация привода", WARN,
                      f"`drive` внутри таблицы ({', '.join(misplaced)}) игнорируется — ключ должен быть верхнеуровневым "
                      f"в `.autopilot-kit/project.toml` (D49)"))
+    rows.append((f"{name}: режим надстройки", *control_row(root)))
     return rows
+
+
+def control_row(root: Path) -> tuple[str, str]:
+    """Режим надстройки проекта (D65): `full` или `thin`; ключ `control` не на своём месте или с неизвестным
+    значением молча даёт `full` — об этом предупреждение."""
+    try:
+        data = tomllib.loads((root / ".autopilot-kit" / "project.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return OK, "full (project.toml нет или не разбирается)"
+    stray = sorted(table for table, body in data.items()
+                   if isinstance(body, dict) and table != "program" and "control" in body)
+    if stray:
+        return WARN, (f"`control` внутри таблицы [{'], ['.join(stray)}] игнорируется — ключ должен быть верхним "
+                      "(до первой таблицы) или в `[program]` (D65); действует `" + gate.control_policy(root) + "`")
+    program = data.get("program")
+    raw = data.get("control") or (program.get("control") if isinstance(program, dict) else None)
+    if raw is not None and raw not in gate.CONTROL_POLICIES:
+        return WARN, f"`control = {raw!r}` — ожидается `full` или `thin` (D65); действует `full`"
+    mode = gate.control_policy(root)
+    return OK, ("thin — гейт в хуке молчит во время прогона, этап сдаётся по жёстким причинам (D65)"
+                if mode == "thin" else "full")
 
 
 def collect_projects(extra: list[Path] | None = None, which=shutil.which, run=None) -> list[tuple[str, str, str]]:

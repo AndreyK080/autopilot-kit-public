@@ -173,6 +173,63 @@ def test_existing_agy_hooks_are_merged(home, tmp_path):
     assert any(line.startswith("без изменений: .agents/hooks.json") for line in again)
 
 
+@pytest.mark.parametrize("template", ["python-cli", "small-web", "generic"])
+def test_agy_hook_command_has_no_quotes(template, home, tmp_path):
+    # D64: App Antigravity 2.32 на Windows молча пропускает команду хука с двойными кавычками
+    target = tmp_path / "proj"
+    report = project.init_project(template, target)
+    assert '"' not in read_agy_hooks(target)["autopilot-gate"]["Stop"][0]["command"]
+    assert not any(line.startswith("ВНИМАНИЕ") for line in report)
+
+
+def test_agy_hook_quoted_when_home_has_space(tmp_path, monkeypatch):
+    home = tmp_path / "my home"
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(home))
+    target = tmp_path / "proj"
+    report = project.init_project("generic", target)
+    command = read_agy_hooks(target)["autopilot-gate"]["Stop"][0]["command"]
+    assert command == f'python "{home.as_posix()}/.autopilot-kit/bin/gate.py" --hook agy-stop'
+    assert any(line.startswith("ВНИМАНИЕ") and "D64" in line for line in report)
+
+
+def test_old_quoted_kit_agy_hook_is_replaced(home, tmp_path):
+    target = tmp_path / "proj"
+    (target / ".agents").mkdir(parents=True)
+    old_command = f'python "{home.as_posix()}/.autopilot-kit/bin/gate.py" --hook agy-stop'
+    original = {"autopilot-gate": {"Stop": [{"type": "command", "command": old_command, "timeout": 600}]},
+                "mine": {"Stop": [{"type": "command", "command": "echo mine"}]}}
+    (target / ".agents" / "hooks.json").write_text(json.dumps(original), encoding="utf-8")
+
+    project.init_project("generic", target)
+    merged = read_agy_hooks(target)
+    hook = merged["autopilot-gate"]["Stop"][0]
+    assert '"' not in hook["command"] and hook["timeout"] == 1200
+    assert merged["mine"] == original["mine"]
+
+
+def test_owner_hook_with_kit_name_is_kept(home, tmp_path):
+    target = tmp_path / "proj"
+    (target / ".agents").mkdir(parents=True)
+    original = {"autopilot-gate": {"Stop": [{"type": "command", "command": "echo owner"}]}}
+    (target / ".agents" / "hooks.json").write_text(json.dumps(original), encoding="utf-8")
+    project.init_project("generic", target)
+    assert read_agy_hooks(target) == original
+
+
+@pytest.mark.parametrize("template", ["python-cli", "small-web", "generic"])
+def test_agy_role_agents_are_installed(template, home, tmp_path):
+    target = tmp_path / "proj"
+    project.init_project(template, target)
+    # D64: уровня pro в App 2.32.1 нет (молча flash-tiered) — сильная модель ревьюерам приходит наследованием от главного агента
+    roles = {"autopilot-executor": "flash", "autopilot-reviewer-spec": "inherit",
+             "autopilot-reviewer-craft": "inherit", "autopilot-final-reviewer": "inherit"}
+    for name, model in roles.items():
+        text = (target / ".agents" / "agents" / f"{name}.md").read_text(encoding="utf-8")
+        assert f"name: {name}" in text and f"model: {model}" in text
+        assert "mainAgent: false" in text and "subagent: true" in text
+    assert "invoke_subagent" in (target / "AGENTS.md").read_text(encoding="utf-8")
+
+
 def test_templates_keep_launch_json_out_of_git():
     # T21.11: конфигурация панели машинно-зависима (абсолютный путь program.py) — вне git, page --launch создаёт её заново
     from kit import project as project_module

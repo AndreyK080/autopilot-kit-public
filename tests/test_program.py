@@ -483,9 +483,167 @@ def test_plan_load_creates_program_and_rich_brief(tmp_path):
     assert text.startswith("full: M2. Недельная сводка — раз в неделю бот присылает")
     for needle in ("Не входит в этап: графики", "Критерии сдачи этапа:", "Опирается на сданные этапы:\n- M1: таблица `expenses`",
                    "Передаёт следующим этапам: функция `weekly_summary`", "Прочитать до спецификации: `docs/idea.md` §3",
-                   "Ограничения и решения программы:\n- Python 3.11+"):
+                   program.RULES_HEAD + "\n- Python 3.11+"):
         assert needle in text, needle
     assert "Результат этапа — документы" not in text
+
+
+def test_constraints_are_project_rules_unless_marked_with_the_stage(proj):
+    # T27.3 (D61): общее ограничение — правило вне аргументов Autopilot; помеченное этапом — требование только его
+    program.cmd_orchestrator(proj, "local_orch")
+    set_program_field(proj, constraints=["Python 3.11+", "[M1] Строки считаются без BOM", "[M2] Вывод в UTF-8",
+                                         "[M1, M2] Без сети", "[ВЛАДЕЛЕЦ] ключи выдаёт владелец"])
+    data = program.load(proj)
+    m1, m2 = data["stages"][0], data["stages"][1]
+    assert program.split_constraints(data, m1) == (["Строки считаются без BOM", "Без сети"],
+                                                   ["Python 3.11+", "[ВЛАДЕЛЕЦ] ключи выдаёт владелец"])
+    args = program.brief(data, m1, rules=False)
+    assert "Ограничения этапа:\n- Строки считаются без BOM\n- Без сети\n" in args
+    assert "Python 3.11+" not in args and "UTF-8" not in args and "[M1]" not in args
+    full = program.brief(data, m1)  # ручной запуск (Codex) и `next`: правила в задании, но названы правилами
+    assert program.RULES_HEAD + "\n- Python 3.11+\n- [ВЛАДЕЛЕЦ] ключи выдаёт владелец" in full
+    assert "Ограничения этапа:\n- Вывод в UTF-8\n- Без сети" in program.brief(data, m2, rules=False)
+    for prompt in (program.stage_prompt(data, m1), program.codex_stage_prompt(data, m1)):
+        inside = prompt.split("-----\n")[1]
+        after = prompt.split("-----\n")[2]
+        assert "Python 3.11+" not in inside and "Без сети" in inside
+        assert after.lstrip().startswith(program.RULES_HEAD) and "- Python 3.11+" in after
+    set_program_field(proj, constraints=["[M1] только своё"])
+    data = program.load(proj)
+    assert program.RULES_HEAD not in program.stage_prompt(data, data["stages"][0])  # правил нет — блока нет
+
+
+def test_debt_stage_of_size_t0_is_briefed_as_one_ticket(proj):
+    # T27.4 (D61): долг размером T0 — список правок одним таском; обычный этап и долг крупнее T0 — как прежде
+    program.cmd_stage_add(proj, "M1f", "Долг M1", "M1f: закрыть остаток M1", "M1f", ["facade.py:427 — гонка закрыта тестом"])
+    path = program.program_path(proj)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for stage, size in zip(data["stages"], ("T0", "T1", "T0")):
+        stage["size"] = size
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    data = program.load(proj)
+    m1, m2, debt = data["stages"]
+    assert program.DEBT_T0 in program.brief(data, debt) and program.DEBT_T0 in program.stage_prompt(data, debt)
+    assert program.DEBT_T0 not in program.brief(data, m1)  # T0, но не долг
+    assert program.DEBT_T0 not in program.brief(data, {**debt, "size": "T1"})
+    ids = [s["id"] for s in data["stages"]]
+    assert program.is_debt_stage(ids, "M1f") and program.is_debt_stage(ids, "M1g") and not program.is_debt_stage(ids, "M2")
+    assert not program.is_debt_stage(["Wf"], "Wf") and program.is_debt_stage(ids, "X9", "Долг по безопасности")
+    assert not program.is_debt_stage(ids, "M1b", "GPU-слот: совместный замер")  # часть этапа, не долг
+
+
+def test_debt_policy_key_drives_plan_check_and_leftovers_hint(proj):
+    toml = proj / ".autopilot-kit" / "project.toml"
+    assert program.debt_policy(proj) == "run"
+    plan_file = proj / "PLAN-DEBT.md"
+    plan_file.write_text(TEMPLATE + "\n### M1f. Долг M1\n\n- Результат: код\n- Цель: закрыть остаток M1\n- Критерии сдачи:\n"
+                         "  - гонка в facade.py закрыта тестом\n- Зависит от: M1\n- Размер: T1\n", encoding="utf-8")
+    assert not any("долг идёт одним таском" in w for w in program.cmd_plan_check(plan_file, proj)["warnings"])
+    toml.write_text('debt = "t0"\n' + toml.read_text(encoding="utf-8"), encoding="utf-8")
+    assert program.debt_policy(proj) == "t0"
+    warnings = program.cmd_plan_check(plan_file, proj)["warnings"]
+    assert sum("долг идёт одним таском" in w for w in warnings) == 1 and any(w.startswith("M1f:") for w in warnings)
+    plan_file.write_text(plan_file.read_text(encoding="utf-8").replace("Зависит от: M1\n- Размер: T1", "Зависит от: M1\n- Размер: T0"),
+                         encoding="utf-8")
+    assert not any("долг идёт одним таском" in w for w in program.cmd_plan_check(plan_file, proj)["warnings"])
+    deliver_m1(proj, concerns=["facade.py:427 — гонка"])
+    assert program.cmd_leftovers(proj, "M1", done=False, note=None)["debtPolicy"].startswith("t0")
+    toml.write_text('[program]\ndebt = "что-то"\n', encoding="utf-8")
+    assert program.debt_policy(proj) == "run" and "debtPolicy" not in program.cmd_leftovers(proj, "M1", done=False, note=None)
+
+
+def test_thin_control_implies_goal_acceptance_and_t0_debt(proj):
+    # D65: один ключ включает тонкий режим; прежние ключи при нём не нужны
+    toml = proj / ".autopilot-kit" / "project.toml"
+    assert (program.control_policy(proj), program.acceptance_policy(proj), program.debt_policy(proj)) == ("full", "strict", "run")
+    base = toml.read_text(encoding="utf-8")
+    toml.write_text('control = "thin"\nacceptance = "strict"\n' + base, encoding="utf-8")
+    assert (program.control_policy(proj), program.acceptance_policy(proj), program.debt_policy(proj)) == ("thin", "goal", "t0")
+    toml.write_text(base + '\n[program]\ncontrol = "thin"\n', encoding="utf-8")
+    assert program.control_policy(proj) == "thin"
+    toml.write_text(base + '\ncontrol = "thin"\n', encoding="utf-8")       # после [gate] — в таблице, игнорируется
+    assert program.control_policy(proj) == "full" and program.acceptance_policy(proj) == "strict"
+
+
+def test_thin_plan_check_suggests_merging_small_neighbours():
+    # D65 п.4: два мелких этапа подряд дороже одного среднего — подсказка только в тонком режиме
+    plan = program.parse_plan(TEMPLATE)
+    sizes = {st["id"]: st["size"] for st in plan["stages"]}
+    assert not any("объедините" in w for w in program.check_plan(plan)["warnings"])
+    pairs = program.small_neighbours(plan)
+    hints = [w for w in program.check_plan(plan, thin=True)["warnings"] if "объедините" in w]
+    assert len(hints) == len(pairs) and all(w.split(":")[0] == second for w, (_, second) in zip(hints, pairs))
+    for st in plan["stages"]:
+        st["size"], st["deliverable"], st["criteria"] = "T1", "код", ["тесты зелёные и проходят"]
+    plan["questions"] = []
+    assert program.small_neighbours(plan) == [("M1", "M2"), ("M2", "M3")], sizes
+    plan["questions"] = [{"id": "Q1", "question": "Формат?", "recommended": "одна строка", "stage": "M2"}]
+    assert program.small_neighbours(plan) == [("M2", "M3")]                    # вопрос до M2 разделяет M1 и M2
+    plan["stages"][1]["criteria"] = ["Живой замер: сводка приходит; где: сервер; когда: после выкладки"]
+    assert program.small_neighbours(plan) == []                               # живой замер после M2 разделяет M2 и M3
+    plan["questions"], plan["stages"][1]["criteria"] = [], ["тесты зелёные и проходят"]
+    plan["stages"][1]["size"] = "T2"
+    assert program.small_neighbours(plan) == []                               # средний этап объединять не с чем
+    plan["stages"][1]["size"] = "T1"
+    plan["stages"][2]["deliverable"] = "документы"
+    assert program.small_neighbours(plan) == [("M1", "M2")]                    # код с документами не объединяем
+    plan["stages"][1]["id"], plan["stages"][1]["title"] = "M1f", "Долг M1"
+    assert program.small_neighbours(plan) == []                               # этап долга — отдельное правило
+
+
+def test_plan_check_reads_thin_mode_from_project(proj):
+    plan_file = proj / "PLAN-T.md"
+    plan_file.write_text(TEMPLATE, encoding="utf-8")
+    expected = len(program.small_neighbours(program.parse_plan(TEMPLATE)))
+    assert not any("объедините" in w for w in program.cmd_plan_check(plan_file, proj)["warnings"])
+    toml = proj / ".autopilot-kit" / "project.toml"
+    toml.write_text('control = "thin"\n' + toml.read_text(encoding="utf-8"), encoding="utf-8")
+    assert sum("объедините" in w for w in program.cmd_plan_check(plan_file, proj)["warnings"]) == expected
+
+
+def test_owner_decisions_of_other_stages_travel_as_project_rules(proj):
+    # T30.2: решение владельца по чужому этапу — правило проекта, а не требование этого этапа
+    program.cmd_ask(proj, "Q1", "Формат вывода M1?", "одна строка", "M1")
+    program.cmd_answer(proj, "Q1", "две строки", assumption=False)
+    program.cmd_ask(proj, "Q2", "Кодировка вывода M2?", "UTF-8", "M2")
+    program.cmd_answer(proj, "Q2", None, assumption=True)
+    program.cmd_ask(proj, "Q3", "Язык сообщений?", "русский", None)
+    program.cmd_answer(proj, "Q3", "русский", assumption=False)
+    data = program.load(proj)
+    m1 = data["stages"][0]
+    args = program.brief(data, m1, rules=False)
+    assert "Q1. Формат вывода M1?" in args and "Q3. Язык сообщений?" in args and "Q2." not in args
+    block = "\n".join(program.rules_block(data, m1))
+    assert program.RULES_HEAD in block and "Решения владельца по другим этапам" in block and "Q2. Кодировка вывода M2?" in block
+    prompt = program.stage_prompt(data, m1)
+    assert "Q2." not in prompt.split("-----\n")[1] and "Q2." in prompt.split("-----\n")[2]
+    assert "Q2." in "\n".join(program.decisions_block(data))                  # подхваченный прогон видит все решения
+
+
+def test_next_lists_what_needs_the_owner_before_the_stage_starts(proj):
+    # T30.3: разрешения берём до старта этапа, а не фразой в его чате посреди работы
+    path = program.program_path(proj)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["stages"][0]["criteria"] = ["тесты зелёные", "Живой замер: 18 глубоких прогонов; где: test-server; когда: после кода"]
+    data["stages"][0]["inScope"] = "протокол замера; платные запросы Serper и Exa в пределах плана; отчёт"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    result = program.cmd_next(proj)
+    assert result["ready"] and len(result["preflight"]) == 2
+    assert result["preflight"][0].startswith("Живой замер:") and "платные запросы" in result["preflight"][1]
+    program.cmd_approve(proj, "add", "Живые прогоны M1 и расход Serper до 700 запросов", None, "M1")
+    assert program.cmd_next(proj)["preflight"] == []                           # разрешение уже записано
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["approvals"], data["stages"][0]["criteria"], data["stages"][0]["inScope"] = [], ["тесты зелёные"], "разбор строк"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    assert program.cmd_next(proj)["preflight"] == []                           # обычный этап — спрашивать нечего
+    assert "не повод ждать владельца (T30.4)" in program.STAGE_RULES
+
+
+def test_plan_check_warns_about_constraint_marked_with_unknown_stage():
+    plan = program.parse_plan(TEMPLATE)
+    plan["constraints"] += ["[M1, M9] без сети", "[ВЛАДЕЛЕЦ] ключи", "[M2] вывод в UTF-8"]
+    warnings = program.check_plan(plan)["warnings"]
+    assert sum("которых нет в плане" in w for w in warnings) == 1 and any("M9" in w for w in warnings)
 
 
 def test_plan_load_merges_without_touching_started(proj):
@@ -503,6 +661,84 @@ def test_plan_load_refuses_broken_plan(proj):
     plan_file.write_text("# План программы: x\n", encoding="utf-8")
     with pytest.raises(program.ProgramError, match="не прошёл проверку"):
         program.cmd_plan_load(proj, plan_file)
+
+
+def test_stages_in_plan_order_anchors_started_and_keeps_foreign():
+    """Живой случай Aura Voice 15.11.2026: этап долга S2f стоял после S14, а должен идти за S3."""
+    stages = [{"id": "S1", "status": "passed"}, {"id": "S2", "status": "passed"},
+              {"id": "S3", "status": "running"}, {"id": "S4", "status": "pending"},
+              {"id": "S5", "status": "pending"}, {"id": "S2f", "status": "pending"}]
+    order = {"S1": 0, "S2": 1, "S2f": 2, "S3": 3, "S4": 4, "S5": 5}
+    assert [s["id"] for s in program.stages_in_plan_order(stages, order)] == \
+        ["S1", "S2", "S3", "S2f", "S4", "S5"]
+    stages.append({"id": "X", "status": "pending"})          # этап вне плана — якорь, не двигается
+    assert [s["id"] for s in program.stages_in_plan_order(stages, order)] == \
+        ["S1", "S2", "S3", "S2f", "S4", "S5", "X"]
+
+
+def test_dependencies_hold():
+    ok = [{"id": "A", "dependsOn": []}, {"id": "B", "dependsOn": ["A"]}]
+    bad = [{"id": "B", "dependsOn": ["A"]}, {"id": "A", "dependsOn": []}]
+    assert program.dependencies_hold(ok) and not program.dependencies_hold(bad)
+    assert program.dependencies_hold([{"id": "B", "dependsOn": ["A"]}])  # зависимость вне программы
+
+
+def _debt_plan(text: str) -> str:
+    """Копия блока M2 как этап долга M2f, вставленный перед M3 — план остаётся валидным."""
+    block = text[text.index("### M2."):text.index("### M3.")]
+    return text.replace("### M3.", block.replace("### M2.", "### M2f. Долг M2 — ", 1) + "### M3.")
+
+
+def test_plan_load_moves_new_debt_stage_before_later_queued(proj):
+    """Новый этап долга встаёт на место из плана, а не в конец очереди выполнения."""
+    first = proj / "PLAN-A.md"
+    first.write_text(TEMPLATE, encoding="utf-8")
+    program.cmd_plan_load(proj, first)
+    assert [s["id"] for s in program.load(proj)["stages"]] == ["M1", "M2", "M3"]
+    program.cmd_start(proj, "M1", adopt=False)                 # идущий этап — якорь
+    second = proj / "PLAN-B.md"
+    second.write_text(_debt_plan(TEMPLATE), encoding="utf-8")
+    lines = program.cmd_plan_load(proj, second)
+    data = program.load(proj)
+    assert [s["id"] for s in data["stages"]] == ["M1", "M2", "M2f", "M3"]
+    assert any(line.startswith("порядок ждущих этапов приведён к плану: M2f") for line in lines), lines
+    assert program.next_pending(data)["id"] == "M2"            # M1 идёт, следующий — по плану
+
+
+def test_plan_check_shows_queue_change_before_load(proj):
+    """T26.2: перестановку ждущих этапов видно в plan-check до записи, а не в отчёте plan-load после неё."""
+    first = proj / "PLAN-A.md"
+    first.write_text(TEMPLATE, encoding="utf-8")
+    assert "queue" not in program.cmd_plan_check(first)            # без проекта — как прежде
+    program.cmd_plan_load(proj, first)
+    program.cmd_start(proj, "M1", adopt=False)
+    same = program.cmd_plan_check(first, proj)
+    assert same["queue"] == {"now": ["M2", "M3"], "afterLoad": ["M2", "M3"]}
+    assert not any("изменит порядок" in w for w in same["warnings"])
+    second = proj / "PLAN-B.md"
+    second.write_text(_debt_plan(TEMPLATE), encoding="utf-8")
+    result = program.cmd_plan_check(second, proj)
+    assert result["queue"] == {"now": ["M2", "M3"], "afterLoad": ["M2", "M2f", "M3"]}
+    warning = [w for w in result["warnings"] if "изменит порядок" in w]
+    assert len(warning) == 1 and "сейчас M2 → M3; станет M2 → M2f → M3" in warning[0]
+    assert [s["id"] for s in program.load(proj)["stages"]] == ["M1", "M2", "M3"]   # проверка ничего не пишет
+    program.cmd_plan_load(proj, second)
+    assert [s["id"] for s in program.load(proj)["stages"] if s["status"] == "pending"] == result["queue"]["afterLoad"]
+    tail = proj / "PLAN-C.md"                                       # новый этап в конце плана — очередь не меняется, только растёт
+    block = TEMPLATE[TEMPLATE.index("### M3."):]
+    tail.write_text(_debt_plan(TEMPLATE) + "\n" + block.replace("### M3.", "### M4.", 1), encoding="utf-8")
+    grown = program.cmd_plan_check(tail, proj)
+    assert grown["ok"], grown["errors"]
+    assert grown["queue"]["afterLoad"][-1] == "M4" and not any("изменит порядок" in w for w in grown["warnings"])
+
+
+def test_plan_load_does_not_report_reorder_when_plan_matches(proj):
+    """Первая загрузка плана не сообщает о перестановке — порядок и так плановый."""
+    plan_file = proj / "PLAN-A.md"
+    plan_file.write_text(TEMPLATE, encoding="utf-8")
+    lines = program.cmd_plan_load(proj, plan_file)
+    assert not any("приведён к плану" in line for line in lines), lines
+    assert [s["id"] for s in program.load(proj)["stages"]] == ["M1", "M2", "M3"]
 
 
 def test_partial_delivery_and_continuation(proj):
@@ -799,6 +1035,29 @@ def test_codex_prompt_uses_dollar_skills_and_text_questions(proj):
     assert "«Этап M1 сдан: <итог одной строкой>»" in text and "-----\nsemi: M1: подсчёт строк" in text
 
 
+def test_agy_prompt_calls_stage_copy_and_roles_from_agents(proj):
+    # D66: в Antigravity этап ведёт субагент; /autopilot там только для человека — вызывается копия autopilot-stage
+    program.cmd_start(proj, "M1", adopt=False)
+    data = program.load(proj)
+    text = program.agy_stage_prompt(data, data["stages"][0])
+    assert "`autopilot-stage`" in text and "-----\nsemi: M1: подсчёт строк" in text
+    assert ".agents/agents/" in text and "invoke_subagent" in text and "autopilot-roles` здесь не используется" in text
+    assert "«Этап M1 сдан: <итог одной строкой>»" in text and "{stage}" not in text and "$autopilot" not in text
+
+
+def test_agy_prompt_answer_continues_run_by_state(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    data = program.load(proj)
+    text = program.agy_stage_prompt(data, data["stages"][0], answer="Владелец: вариант Б")
+    assert "без аргументов" in text and "ap.py answered" in text and "-----\nВладелец: вариант Б\n-----" in text
+    assert "semi: M1" not in text
+
+
+def test_drive_id_antigravity():
+    assert program.drive_id({"ANTIGRAVITY_CONVERSATION_ID": "c1"}) == "agy"
+    assert program.drive_id({"ANTIGRAVITY_CONVERSATION_ID": "c1", "CODEX_THREAD_ID": "t"}) == "codex"
+
+
 def test_codex_stage_registers_long_jobs_and_status_reports_them(proj, fake_codex):
     # D47 для Codex: этап регистрирует долгую работу, оркестратор видит её состояние в codex-status и возобновляет этап
     program.cmd_start(proj, "M1", adopt=False)
@@ -919,6 +1178,44 @@ def start_long_job(proj, code):
     program.cmd_bind(proj, "M1", "local_stage")
     write_run(proj, stages=[{"id": "build", "status": "active"}], updatedAt=stamp(-3000))  # прогон молчит: тест идёт на сервере
     program.cmd_job(proj, "set", "r2", probe_exit(code), stamp(600))
+
+
+def silent_stage(proj, minutes=-3000):
+    program.cmd_orchestrator(proj, "local_orch")
+    program.cmd_start(proj, "M1", adopt=False)
+    program.cmd_bind(proj, "M1", "local_stage")
+    write_run(proj, stages=[{"id": "build", "status": "active"}], updatedAt=stamp(minutes))
+
+
+def test_watch_does_not_wake_a_stage_that_registered_a_hold(proj):
+    # T29.8 (demo-stack W6/W7, 22-23.11): этап ждал «окно открыто», сторож будил его каждый час зря
+    silent_stage(proj)
+    assert watched(proj)["action"] == "wake_stage"
+    text = program.cmd_hold(proj, "set", "окно deep № 2 — жду «окно открыто» от оркестратора", stamp(180))
+    assert "сторож не будит до срока" in text and program.load(proj)["hold"]["stage"] == "M1"
+    result = watched(proj)
+    assert result["action"] == "none" and "окно deep № 2" in result["note"] and "не бужу" in result["note"]
+    assert program.cmd_hold(proj, "clear", None, None) == "ожидание снято"
+    assert "hold" not in program.load(proj)
+
+
+def test_hold_expires_goes_stale_when_the_run_moves_and_validates_input(proj):
+    silent_stage(proj)
+    program.cmd_hold(proj, "set", "окно сервера", stamp(120))
+    data = program.load(proj)
+    data["hold"]["until"] = stamp(-5)                                         # срок вышел — обычные правила тишины
+    program.save(proj, data)
+    assert program.active_hold(program.load(proj), program.load(proj)["stages"][0], program.read_run(proj)) is None
+    program.cmd_hold(proj, "set", "окно сервера", stamp(120))
+    write_run(proj, stages=[{"id": "build", "status": "active"}], updatedAt=stamp(5))    # прогон сдвинулся после записи
+    data = program.load(proj)
+    assert program.active_hold(data, data["stages"][0], program.read_run(proj)) is None
+    for reason, until, match in ((None, stamp(60), "требует"), ("окно", "завтра", "ISO"), ("окно", stamp(-10), "в прошлом"),
+                                 ("окно", stamp(60 * 60), "пауза программы")):
+        with pytest.raises(program.ProgramError, match=match):
+            program.cmd_hold(proj, "set", reason, until)
+    assert "hold set" in program.STAGE_RULES and "T29.8" in program.STAGE_RULES
+    assert program.main(["--project", str(proj), "hold", "show"]) == 0
 
 
 def test_watch_trusts_a_live_long_job_over_a_silent_run(proj):
@@ -1378,6 +1675,60 @@ def test_report_metrics_from_gate_log(proj, capsys):
 def test_report_metrics_without_log(proj):
     deliver_m1(proj)
     assert "Журнала нет" in program.cmd_metrics(proj)
+
+
+def timed_stage(proj, tickets, finished=True):
+    """Этап M1 с прогоном в своей папке: старт этапа — минута 0, таски — по смещениям в минутах."""
+    program.cmd_start(proj, "M1", adopt=False)
+    data = json.loads(program.program_path(proj).read_text(encoding="utf-8"))
+    data["stages"][0].update(startedAt=stamp(0), runDir="2026-10-23-demo", status="passed" if finished else "running",
+                             finishedAt=stamp(600) if finished else None)
+    program.program_path(proj).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    folder = proj / ".autopilot" / ("2026-10-23-demo" if finished else "2026-10-23-demo--wip")
+    folder.mkdir(parents=True)
+    state = {"dir": folder.name, "startedAt": stamp(1), "tickets": [
+        {"id": tid, "status": "done", "startedAt": stamp(a), "finishedAt": stamp(b), "repairs": rep}
+        for tid, a, b, rep in tickets]}
+    (folder / "state.js").write_text("window.STATE =\n" + json.dumps(state), encoding="utf-8")
+    return data
+
+
+def test_stage_timing_splits_pre_build_tail_and_counts_fix_tickets(proj):
+    data = timed_stage(proj, [("01", 30, 90, 1), ("02", 90, 150, 0), ("F1", 200, 260, 0), ("F2", 300, 330, 2)])
+    log = [{"stage": "M1", "mode": "hook", "result": "pass", "commands": [{"seconds": 1800}]},
+           {"stage": "M1", "mode": "hook", "result": "block", "commands": [{"seconds": 1800}]},
+           {"stage": "M1", "mode": "hook", "result": "skip-unchanged"},
+           {"stage": "M1", "mode": "manual", "result": "pass", "commands": [{"seconds": 900}]},
+           {"stage": "M2", "mode": "hook", "result": "pass", "commands": [{"seconds": 3600}]}]
+    (proj / ".autopilot-kit" / "gate_log.jsonl").write_text("\n".join(json.dumps(e) for e in log), encoding="utf-8")
+    row = program.stage_timing(proj, data["stages"][0], log)
+    assert round(row["wall"], 1) == 10.0 and round(row["pre"], 1) == 0.5
+    assert round(row["build"], 1) == 2.0 and round(row["tail"], 1) == 7.5
+    assert (row["planned"], row["fixes"], row["repairs"]) == (2, 2, 3)
+    assert (row["hookRuns"], row["hookHours"], row["manualRuns"], row["manualHours"]) == (2, 1.0, 1, 0.25)
+    text = program.cmd_metrics(proj)
+    assert "## Время этапов" in text and "| M1 | 10,0 | 0,5 | 2,0 | 7,5 | 2 | 0 | 2 | 3 | 2 | 1,0 | 1 | 0,2 |" in text
+    assert "подготовка 5%, разработка 20%, хвост 75%" in text and "хвост 7,5 ч" in text
+
+
+def test_stage_timing_without_run_or_unfinished_gives_dashes(proj):
+    data = timed_stage(proj, [("01", 30, 90, 0)], finished=False)
+    row = program.stage_timing(proj, data["stages"][0], [])
+    assert row["wall"] is None and row["tail"] is None and round(row["build"], 1) == 1.0  # прогон в папке --wip найден
+    empty = program.stage_timing(proj, {**data["stages"][0], "runDir": "нет-такой-папки", "startedAt": None}, [])
+    assert empty["pre"] is None and empty["build"] is None and empty["planned"] == 0
+    text = program.cmd_metrics(proj)
+    assert "| M1 | — | 0,5 | 1,0 | — | 1 | 0 | 0 | 0 |" in text and "Медиана этапа" not in text
+
+
+def test_stage_timing_finds_run_by_window_and_stops_build_at_first_fix(proj):
+    # таск 01 сдан повторно после ремонта (finishedAt позже F1): разработка кончается на старте F1
+    data = timed_stage(proj, [("01", 30, 400, 1), ("F1", 150, 200, 0)])
+    stage = {**data["stages"][0], "runDir": None}  # папка прогона не записана — ищем по окну этапа
+    row = program.stage_timing(proj, stage, [])
+    assert round(row["build"], 1) == 2.0 and round(row["tail"], 1) == 7.5
+    write_run(proj, startedAt=stamp(900), tickets=[{"id": "09", "startedAt": stamp(901), "finishedAt": stamp(902)}])
+    assert program.stage_timing(proj, stage, [])["planned"] == 1  # чужой текущий прогон сданному этапу не приписан
 
 
 def test_approval_question_is_never_answered_by_recommendation(proj):
@@ -1872,6 +2223,24 @@ def test_stage_rules_forbid_ending_turn_with_live_background_agent():
     assert "работа НЕ считается сделанной" in rules
 
 
+def test_stage_rules_let_subscription_drive_end_turn_and_keep_ban_for_gate(proj):
+    # D62: на приводе claude фоновые субагенты конец хода переживают — ждать уведомления, не опрашивать
+    data = program.load(proj)
+    stage = data["stages"][0]
+    assert program.stage_rules(None) == program.STAGE_RULES == program.stage_rules("claude-gate")
+    for drive in (None, "claude-gate", "codex"):
+        prompt = program.stage_prompt({**data, "drive": drive}, stage)
+        assert program.BACKGROUND_MARK in prompt and "Не жди циклом" not in prompt
+    prompt = program.stage_prompt({**data, "drive": "claude"}, stage)
+    assert program.BACKGROUND_MARK not in prompt and "Заявил фоновую работу и закончил ход" not in prompt
+    for phrase in ("**закончи ход**", "разбудит уведомление", "Не жди циклом", "didn't finish before the previous session ended",
+                   "работа НЕ считается сделанной"):
+        assert phrase in prompt, phrase
+    rules = program.stage_rules("claude")
+    assert rules.count("\n- ") == program.STAGE_RULES.count("\n- ")           # заменён один пункт, остальные на месте
+    assert "- Документы проекта (AGENTS.md" in rules and "job set" in rules.split(program.BACKGROUND_CLAUDE)[0]
+
+
 def test_program_skill_verifies_background_claims_by_events_and_tree():
     from kit import commands
     text = " ".join((commands.KIT_ROOT / "skills" / "autopilot-program" / "SKILL.md").read_text(encoding="utf-8").split())
@@ -2139,3 +2508,408 @@ def test_pool_target_grows_with_pending_stages_and_release_returns_a_chat(proj):
     assert "не было" in program.cmd_pool(proj, "release", "local_none")
     with pytest.raises(program.ProgramError):
         program.cmd_pool(proj, "release", None)
+
+
+# ── T24.1: два вида критериев, числа в документах ──
+
+LIVE_CRITERION = "Живой замер: набор из 6 тем × 2 прогона, где: test-server, когда: в этом этапе после выкладки"
+
+
+def test_live_criteria_are_checked_for_place_and_time_and_shown_apart_in_the_brief(proj):
+    text = TEMPLATE.replace("  - `python -m pytest -q` — зелёный\n- Зависит от: M1",
+                            f"  - `python -m pytest -q` — зелёный\n  - {LIVE_CRITERION}\n  - Живой замер: работает живьём\n- Зависит от: M1", 1)
+    result = program.check_plan(program.parse_plan(text))
+    assert any("работает живьём" in w and "«где» и «когда»" in w for w in result["warnings"])
+    assert not any("набор из 6 тем" in w and "«где»" in w for w in result["warnings"])
+    data = program.load(proj)
+    stage = data["stages"][0]
+    stage["criteria"] = ["`pytest -q` зелёный", LIVE_CRITERION]
+    brief = program.brief(data, stage)
+    assert "Критерии сдачи этапа (код и тесты — их проверяет приёмка при сдаче):\n- `pytest -q` зелёный" in brief
+    assert "Живые замеры (слепая приёмка их не проверяет" in brief and f"- {LIVE_CRITERION}" in brief
+    assert brief.index("Критерии сдачи") < brief.index("Живые замеры")
+    stage["criteria"] = ["`pytest -q` зелёный"]
+    plain = program.brief(data, stage)  # без живых замеров заголовок прежний
+    assert "Живые замеры" not in plain and "Критерии сдачи этапа:\n- `pytest -q` зелёный" in plain
+
+
+def test_stage_rules_forbid_volatile_numbers_in_documents():
+    for rules in (program.STAGE_RULES, program.CODEX_RULES):
+        assert "не должны содержать чисел, которые меняются с каждым" in rules and "T24.1" in rules
+
+
+# ── T24.2: политика приёмки «goal» и бэклог ──
+
+MISMATCHES = ["R07 — статус не виден в окне после сохранения",
+              "Документация частично: AGENTS.md:5 «712 тестов, около 260 с» при факте 747 и 311 с",
+              "Не проверено приёмкой (запрет на чтение рабочей папки): состав reports/"]
+
+
+def set_policy(proj, value):
+    (proj / ".autopilot-kit").mkdir(exist_ok=True)
+    (proj / ".autopilot-kit" / "project.toml").write_text(f'acceptance = "{value}"\n[gate]\ncommands = []\n', encoding="utf-8")
+
+
+def test_classify_mismatch_and_policy_reader(proj):
+    assert [program.classify_mismatch(m) for m in MISMATCHES] == ["goal", "wording", "live"]
+    assert program.acceptance_policy(proj) == "strict"  # по умолчанию прежнее поведение
+    set_policy(proj, "goal")
+    assert program.acceptance_policy(proj) == "goal"
+    (proj / ".autopilot-kit" / "project.toml").write_text('[program]\nacceptance = "goal"\n', encoding="utf-8")
+    assert program.acceptance_policy(proj) == "goal"  # и в таблице [program]: ключ после [gate] не пропадает молча
+    (proj / ".autopilot-kit" / "project.toml").write_text('acceptance = "nonsense"\n', encoding="utf-8")
+    assert program.acceptance_policy(proj) == "strict"
+
+
+def test_strict_policy_fails_on_any_blind_mismatch_as_before(proj):
+    verdict = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES})
+    assert verdict["verdict"] == "failed" and len([r for r in verdict["reasons"] if r.startswith("расхождение")]) == 3
+
+
+def test_goal_policy_fails_only_on_goal_mismatches_and_keeps_the_rest_as_leftovers(proj):
+    set_policy(proj, "goal")
+    verdict = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES})
+    reasons = [r for r in verdict["reasons"] if r.startswith("расхождение")]
+    assert verdict["verdict"] == "failed" and len(reasons) == 1 and "R07" in reasons[0]
+    assert len(verdict["wording"]) == 1 and len(verdict["live"]) == 1
+    program.cmd_stage_set(proj, "M1", "passed", "принято: как есть")
+    left = program.cmd_leftovers(proj, "M1", done=False, note=None)
+    assert len(left["wording"]) == 1 and len(left["live"]) == 1 and "формулировок документов 1" in left["summary"]
+
+
+def set_thin(proj):
+    (proj / ".autopilot-kit").mkdir(exist_ok=True)
+    (proj / ".autopilot-kit" / "project.toml").write_text('control = "thin"\n[gate]\ncommands = []\n', encoding="utf-8")
+
+
+def test_thin_control_passes_a_stage_with_blind_mismatches_and_keeps_them_as_leftovers(proj):
+    # D65 п.2: ядро прогон сдало — расхождения приёмки этап не валят, а лежат в остатке тремя группами
+    set_thin(proj)
+    verdict = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES})
+    assert verdict["verdict"] == "passed" and verdict["reasons"] == [] and verdict["control"] == "thin"
+    assert verdict["goal"] == [MISMATCHES[0]] and len(verdict["wording"]) == 1 and len(verdict["live"]) == 1
+    left = program.cmd_leftovers(proj, "M1", done=False, note=None)
+    assert left["goal"] == [MISMATCHES[0]] and left["count"] >= 3 and not left["acceptedAsIs"]
+    assert "расхождений по цели" in left["summary"]
+    with pytest.raises(program.ProgramError, match="уже|не провален|ремонт"):
+        program.cmd_stage_repair(proj, "M1")                      # ремонтировать нечего: этап сдан
+
+
+def test_thin_control_still_fails_on_hard_reasons(proj):
+    set_thin(proj)
+    verdict = deliver_m1(proj, gates={"G3": {"ok": False}, "G4": {"ok": True}}, blind={"mismatches": MISMATCHES},
+                         tickets=[{"id": "01", "status": "done"}, {"id": "02", "status": "failed"}])
+    assert verdict["verdict"] == "failed" and verdict["goal"] == [MISMATCHES[0]]
+    assert any("G3" in r for r in verdict["reasons"]) and any("таск 02 не сдан" in r for r in verdict["reasons"])
+    assert not any(r.startswith("расхождение") for r in verdict["reasons"])
+
+
+def test_thin_control_fails_without_blind_acceptance_and_on_red_gate(proj, home):
+    set_thin(proj)
+    program.cmd_start(proj, "M1", adopt=False)
+    finished_run(proj, gates={"G2": {"ok": True}, "G3": {"ok": True}})          # слепой приёмки не было
+    write_progress(proj)
+    commit(proj, program.LANDING_SUBJECT)
+    verdict = program.cmd_check(proj, "M1", record=False, with_gate=False)
+    assert verdict["verdict"] == "failed" and any("G4" in r for r in verdict["reasons"])
+
+
+def test_thin_control_carries_goal_leftovers_into_the_next_stage_brief(proj):
+    # D65 п.3: остаток по цели сам едет в задание следующего этапа; разбор вручную не нужен
+    set_thin(proj)
+    verdict = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES},
+                         concerns=["facade.py:427 — гонка"])
+    assert verdict["verdict"] == "passed" and "1 → M2" in verdict["carried"]
+    data = program.load(proj)
+    items = data["backlog"]
+    assert [(b["from"], b["to"], b["auto"]) for b in items] == [("M1", "M2", True)] and items[0]["text"] == MISMATCHES[0]
+    assert data["stages"][0]["leftoversTriaged"]["auto"] is True
+    assert program.cmd_next(proj)["ready"]                                   # остаток не держит следующий этап
+    brief = program.brief(data, data["stages"][1])
+    assert program.CARRY_HEAD + "\n- (из M1) " + MISMATCHES[0] in brief
+    assert "AGENTS.md:5" not in brief and "гонка" not in brief                # формулировки и замечания не едут
+    inside = program.stage_prompt(data, data["stages"][1]).split("-----\n")[1]
+    assert MISMATCHES[0] in inside                                            # это требование этапа — в аргументах Autopilot
+    assert program.CARRY_HEAD not in program.brief(data, data["stages"][0])
+    assert program.backlog_problems(data) == []
+    program.cmd_check(proj, "M1", record=True, with_gate=False)               # повтор проверки пунктов не плодит
+    assert len(program.load(proj)["backlog"]) == 1
+
+
+def test_thin_control_closes_carried_items_and_reports_the_flow(proj):
+    set_thin(proj)
+    deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES})
+    program.cmd_start(proj, "M2", adopt=False)
+    finished_run(proj, startedAt=stamp(3), finishedAt=stamp(4), blind={"checked": 3, "matched": 2, "mismatches": ["R09 — экспорт пустой"]})
+    write_progress(proj)
+    commit(proj, program.LANDING_SUBJECT)
+    verdict = program.cmd_check(proj, "M2", record=True, with_gate=False)
+    assert verdict["verdict"] == "passed" and "закрыто привезённых: 1" in verdict["carried"]
+    data = program.load(proj)
+    first, second = data["backlog"]
+    assert first["closedBy"] == "M2" and second["from"] == "M2" and second["to"] is None    # ждущих этапов больше нет
+    problems = program.backlog_problems(data)
+    assert len(problems) == 1 and "остатку некуда ехать" in problems[0]
+    assert "нераспределённый остаток: 1" in program.cmd_track(proj)
+    report = program.cmd_report(proj)
+    assert "вошёл в M2, этап сдан" in report and "ждёт этапа" in report
+    assert "M1: получил 0, оставил 1" in report and "M2: получил 1, оставил 1" in report
+
+
+def test_thin_control_caps_carried_items_per_stage_and_full_mode_does_not_carry(proj):
+    program.cmd_stage_add(proj, "M3", "Экспорт", "M3: экспорт", "M3", ["тесты зелёные"])
+    many = [f"R{n:02d} — расхождение по цели номер {n}" for n in range(1, 14)]
+    full = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": many})
+    assert full["verdict"] == "failed" and "carried" not in full and not program.load(proj).get("backlog")
+    set_thin(proj)
+    assert "остаток разнесён" in program.cmd_stage_accept(proj, "M1", None)   # принят как есть: причины провала едут дальше
+    data = program.load(proj)
+    assert len(program.carried_to(data, "M2")) == program.CARRY_LIMIT == 10
+    assert len(program.carried_to(data, "M3")) == 3
+    assert "10 → M2, 3 → M3" in data["stages"][0]["leftoversTriaged"]["note"]
+
+
+RED_G4 = {"G2": {"ok": True}, "G3": {"ok": True}, "G4": {"ok": False, "checked": 3, "matched": 0}}
+
+
+def test_red_g4_of_the_run_does_not_fail_a_thin_stage(proj):
+    # T29.6 (живой факт D11 DeerFlow 16.11): ядро ставит G4 красным при любом расхождении — в тонком режиме это остаток
+    set_thin(proj)
+    verdict = deliver_m1(proj, gates=RED_G4, blind={"mismatches": MISMATCHES})
+    assert verdict["verdict"] == "passed" and verdict["reasons"] == []
+    assert any("G4 красный" in w for w in verdict["warnings"]) and "1 → M2" in verdict["carried"]
+
+
+def test_red_g4_with_only_live_mismatch_passes_in_thin_and_goal(proj):
+    for setup in (set_thin, lambda p: set_policy(p, "goal")):
+        setup(proj)
+        program.cmd_start(proj, "M1", adopt=False)
+        finished_run(proj, gates=RED_G4, blind={"mismatches": [MISMATCHES[2]]})
+        write_progress(proj)
+        commit(proj, program.LANDING_SUBJECT)
+        verdict = program.cmd_check(proj, "M1", record=False, with_gate=False)
+        assert verdict["verdict"] == "passed" and verdict["live"] == [MISMATCHES[2]], verdict["reasons"]
+        program.cmd_stage_set(proj, "M1", "pending", None)
+
+
+def test_red_g4_still_fails_when_policy_says_so(proj):
+    verdict = deliver_m1(proj, gates=RED_G4, blind={"mismatches": MISMATCHES})          # strict: как прежде
+    assert verdict["verdict"] == "failed" and any(r.startswith("G4") for r in verdict["reasons"])
+    program.cmd_stage_set(proj, "M1", "pending", None)
+    set_policy(proj, "goal")
+    program.cmd_start(proj, "M1", adopt=False)
+    finished_run(proj, gates=RED_G4, blind={"mismatches": MISMATCHES})                   # goal: есть расхождение по цели
+    write_progress(proj)
+    commit(proj, program.LANDING_SUBJECT)
+    verdict = program.cmd_check(proj, "M1", record=False, with_gate=False)
+    assert verdict["verdict"] == "failed" and any(r.startswith("G4") for r in verdict["reasons"])
+    set_thin(proj)
+    finished_run(proj, gates=RED_G4, blind={"mismatches": []})                           # красный G4 без объяснения
+    verdict = program.cmd_check(proj, "M1", record=False, with_gate=False)
+    assert verdict["verdict"] == "failed" and any(r.startswith("G4") for r in verdict["reasons"])
+
+
+def gate_script_sequence(home, *results):
+    """Подменяет установленный gate.py: каждый запуск берёт следующий результат из списка — "ok", "red" или "timeout"."""
+    script = home / ".autopilot-kit" / "bin" / "gate.py"
+    state = script.with_name("gate_seq.json")
+    state.write_text(json.dumps(list(results)), encoding="utf-8")
+    script.write_text(
+        "import json, sys, pathlib\n"
+        f"p = pathlib.Path(r'{state}')\n"
+        "seq = json.loads(p.read_text(encoding='utf-8'))\n"
+        "cur = seq.pop(0) if len(seq) > 1 else seq[0]\n"
+        "p.write_text(json.dumps(seq), encoding='utf-8')\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "print({'ok': 'ГЕЙТ ПРОЙДЕН', 'red': 'ГЕЙТ НЕ ПРОЙДЕН\\nFAILED tests/test_x.py::test_a',\n"
+        "       'timeout': 'ГЕЙТ НЕ ПРОЙДЕН\\n[превышен таймаут 600 с]'}[cur])\n"
+        "sys.exit(0 if cur == 'ok' else 1)\n", encoding="utf-8")
+    return state
+
+
+def delivered_run(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    finished_run(proj)
+    write_progress(proj)
+    commit(proj, program.LANDING_SUBJECT)
+
+
+def test_gate_timeout_at_delivery_is_retried_once_and_then_passes(proj, home):
+    # T29.7 (G1 demo-stack 16.11): предел времени при занятой машине — не падение тестов
+    state = gate_script_sequence(home, "timeout", "ok")
+    delivered_run(proj)
+    verdict = program.cmd_check(proj, "M1", record=True, with_gate=True)
+    assert verdict["verdict"] == "passed" and any("со второго запуска" in w for w in verdict["warnings"])
+    assert json.loads(state.read_text(encoding="utf-8")) == ["ok"]            # гейт запускался ровно дважды
+
+
+def test_gate_timeout_twice_keeps_the_stage_running_without_repair(proj, home):
+    gate_script_sequence(home, "timeout")
+    delivered_run(proj)
+    verdict = program.cmd_check(proj, "M1", record=True, with_gate=True)
+    assert verdict["verdict"] == "gate_timeout" and "ремонт этапу не нужен" in verdict["why"]
+    stage = program.load(proj)["stages"][0]
+    assert stage["status"] == "running" and not stage.get("finishedAt") and not stage.get("verdict")
+    with pytest.raises(program.ProgramError, match="не провален"):
+        program.cmd_stage_repair(proj, "M1")
+    gate_script_sequence(home, "ok")                                           # машина освободилась
+    assert program.cmd_check(proj, "M1", record=True, with_gate=True)["verdict"] == "passed"
+
+
+def test_red_gate_is_not_mistaken_for_a_timeout_and_timeout_does_not_hide_other_reasons(proj, home):
+    state = gate_script_sequence(home, "red")
+    delivered_run(proj)
+    verdict = program.cmd_check(proj, "M1", record=False, with_gate=True)
+    assert verdict["verdict"] == "failed" and "гейт проекта не пройден" in verdict["reasons"]
+    assert json.loads(state.read_text(encoding="utf-8")) == ["red"]            # красные тесты повтором не лечатся
+    gate_script_sequence(home, "timeout")
+    finished_run(proj, tickets=[{"id": "01", "status": "failed"}])
+    verdict = program.cmd_check(proj, "M1", record=False, with_gate=True)
+    assert verdict["verdict"] == "failed" and any("предел времени" in r for r in verdict["reasons"])
+    assert any("таск 01 не сдан" in r for r in verdict["reasons"])
+
+
+def test_too_many_strong_tickets_give_a_warning_and_show_in_metrics(proj):
+    # T29.9: после D58 таск «сильная» идёт на самой дорогой модели, а план помечал так 60–70% тасков
+    tickets = [{"id": "01", "status": "done", "model": "сильная"}, {"id": "02", "status": "done", "model": "сильная"},
+               {"id": "03", "status": "done", "model": "обычная"}, {"id": "F1", "status": "done", "model": "сильная"}]
+    assert program.strong_tickets({"tickets": tickets}) == (2, 3)             # F-таск не считается
+    verdict = deliver_m1(proj, tickets=tickets)
+    assert verdict["verdict"] == "passed" and any("сильных тасков 2 из 3" in w for w in verdict["warnings"])
+    assert "Класс таска `Модель: сильная` ставь редко" in program.STAGE_RULES
+    few = [{"id": "01", "status": "done", "model": "сильная"}, {"id": "02", "status": "done", "model": "обычная"},
+           {"id": "03", "status": "done", "model": "обычная"}]
+    assert program.strong_tickets({"tickets": few}) == (1, 3)
+    program.cmd_stage_set(proj, "M1", "pending", None)
+    program.cmd_start(proj, "M1", adopt=False)
+    finished_run(proj, tickets=few)
+    write_progress(proj)
+    commit(proj, program.LANDING_SUBJECT)
+    assert not any("сильных тасков" in w for w in program.cmd_check(proj, "M1", record=False, with_gate=False)["warnings"])
+    assert program.strong_tickets({"tickets": tickets[:2]}) == (2, 2)          # два таска — слишком мало для вывода
+    assert program.strong_tickets(None) == (0, 0)
+
+
+def test_goal_policy_with_only_wording_passes_but_leftovers_need_backlog_items(proj):
+    set_policy(proj, "goal")
+    verdict = deliver_m1(proj, gates={"G4": {"ok": True}}, blind={"mismatches": MISMATCHES[1:]})
+    assert verdict["verdict"] == "passed"
+    assert not program.cmd_next(proj)["ready"]  # остаток надо разобрать
+    with pytest.raises(program.ProgramError, match="в бэклоге с него записано 0"):
+        program.cmd_leftovers(proj, "M1", done=True, note="формулировки — в M2")
+    with pytest.raises(program.ProgramError, match="ровно один"):
+        program.cmd_backlog(proj, "add", "число тестов в AGENTS.md", "M1", None, None)
+    with pytest.raises(program.ProgramError, match="ровно один"):
+        program.cmd_backlog(proj, "add", "x", "M1", "M2", "владелец")
+    assert program.cmd_backlog(proj, "add", "число тестов в AGENTS.md — команда вместо числа", "M1", "M2", None).startswith("бэклог B1: → M2")
+    with pytest.raises(program.ProgramError, match="записано 1"):
+        program.cmd_leftovers(proj, "M1", done=True, note="формулировки — в M2")
+    assert program.cmd_backlog(proj, "add", "состав reports/ — живой замер в M2", "M1", None, "владелец 12.11").startswith("бэклог B2: снято")
+    assert program.cmd_leftovers(proj, "M1", done=True, note="бэклог B1, B2").startswith("остаток этапа M1 разобран")
+    assert "бэклог в порядке: 2 пунктов" in program.cmd_backlog(proj, "check", None, None, None, None)
+    assert "## Бэклог" in program.cmd_report(proj) and "B1 (M1)" in program.cmd_report(proj)
+
+
+def test_backlog_refuses_a_delivered_stage_and_check_finds_dangling_items(proj):
+    deliver_m1(proj)
+    with pytest.raises(program.ProgramError, match="уже"):
+        program.cmd_backlog(proj, "add", "что-то", "M1", "M1", None)
+    program.cmd_backlog(proj, "add", "что-то", "M1", "M2", None)
+    data = program.load(proj)
+    next(s for s in data["stages"] if s["id"] == "M2")["status"] = "skipped"
+    program.save(proj, data)
+    assert program.backlog_problems(program.load(proj)) and "M2" in program.backlog_problems(program.load(proj))[0]
+    assert "нераспределённый остаток: 1" in program.cmd_track(proj)
+
+
+def test_program_skill_forbids_waiting_in_the_question_box():
+    # D60: поле «следующий шаг» и «коммить?» не способ ждать владельца под полной автономией
+    from kit import commands
+    text = " ".join((commands.KIT_ROOT / "skills" / "autopilot-program" / "SKILL.md").read_text(encoding="utf-8").split())
+    for phrase in ("**The end-of-turn question box is not a way to wait (D60).**", "**commit them yourself, locally**",
+                   "«Решил: …; скажите, если иначе»", "A choice between options that has a recommendation",
+                   "only for an owner task, never for a decision, see D60"):
+        assert phrase in text, phrase
+
+
+def test_agy_shims_written_hidden_and_forward(tmp_path, monkeypatch):
+    """D66: в Antigravity program.py кладёт переходники в проект — Auto не спрашивает команды внутри проекта."""
+    import subprocess
+    import sys
+    home = tmp_path / "home"
+    (home / ".autopilot-kit" / "bin").mkdir(parents=True)
+    (home / ".autopilot-kit" / "bin" / "program.py").write_text(
+        "import sys; print('real', sys.argv[1:])\n", encoding="utf-8")
+    project = tmp_path / "proj"
+    project.mkdir()
+    git(project, "init", "-q")
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(home))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "c1")
+    monkeypatch.setenv("AUTOPILOT_KIT_NO_SERVE", "1")
+    monkeypatch.chdir(project)
+    assert program.ensure_project_shims(project) == ["program.py", "gate.py"]
+    assert program.ensure_project_shims(project) == []  # уже на месте — не переписывает
+    exclude = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert ".autopilot-kit/program.py" in exclude and ".autopilot-kit/gate.py" in exclude
+    program.ensure_project_shims(project)
+    assert (project / ".git" / "info" / "exclude").read_text(encoding="utf-8") == exclude  # без дублей
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True).stdout.strip() == ""
+    env = {**os.environ, "AUTOPILOT_KIT_HOME": str(home)}
+    out = subprocess.run([sys.executable, ".autopilot-kit/program.py", "start", "S3"], cwd=project, env=env,
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "real ['start', 'S3']"
+
+
+def test_shims_only_under_agy(tmp_path, monkeypatch):
+    project = tmp_path / "proj"
+    project.mkdir()
+    git(project, "init", "-q")
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AUTOPILOT_KIT_NO_SERVE", "1")
+    for name in ("ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CODEX_SANDBOX"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(project)
+    try:
+        program.main(["status"])
+    except (SystemExit, Exception):
+        pass
+    assert not (project / ".autopilot-kit" / "program.py").exists()
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "c1")
+    try:
+        program.main(["status"])
+    except (SystemExit, Exception):
+        pass
+    assert (project / ".autopilot-kit" / "program.py").exists()
+
+
+def test_agy_rules_name_shims():
+    assert "python .autopilot-kit/gate.py" in program.AGY_RULES
+    assert "WaitMsBeforeAsync" in program.AGY_RULES and "python -c" in program.AGY_RULES
+
+
+def test_links_lists_every_registered_program_with_its_server_state(proj, home):
+    # D67: постоянные адреса дашбордов — закладка владельца открывает их, даже когда вкладка в панели чата погасла
+    assert program.cmd_links() == "программ в реестре машины нет"
+    program.register_program(proj, "wc2")
+    line = program.cmd_links()
+    assert line.startswith("proj: http://localhost:") and f":{program.page_port(proj)}/program.html" in line
+    assert "этапов 0/2" in line and "сервер" in line
+
+
+def test_guard_file_rules_in_stage_rules_and_skill():
+    # D68: правка охранного файла — разрешение заранее и в начале тикета
+    from kit import commands
+    assert "Охранные файлы (D68)" in program.STAGE_RULES and "[Undermining Oversight]" in program.STAGE_RULES
+    assert "в начале этапа" in program.STAGE_RULES and "один тикет, а не вся цепочка" in program.STAGE_RULES
+    text = " ".join((commands.KIT_ROOT / "skills" / "autopilot-program" / "SKILL.md").read_text(encoding="utf-8").split())
+    for phrase in ("**Guard files (D68).**", "[Undermining Oversight]", "Never edit the guard file yourself"):
+        assert phrase in text, phrase
+
+
+@pytest.mark.parametrize("drive, warns", [("claude", True), (None, True), ("agy", False), ("codex", False)])
+def test_reserve_warning_only_where_pool_exists(drive, warns):
+    """В Antigravity и Codex этапы не запускаются из резерва чатов — «резерв пуст» там не показываем."""
+    data = {"stages": [{"id": "S1", "status": "running"}, {"id": "S2", "status": "pending"}], "pool": []}
+    if drive:
+        data["drive"] = drive
+    assert program.reserve_empty(data) is warns

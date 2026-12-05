@@ -419,7 +419,9 @@ function quality(v, s) {
   const reasons = v.reasons || [];
   const rest = (v.verdict === 'failed' ? reasons.length : reasons.filter(r => r.startsWith('расхождение слепой приёмки')).length) +
     (v.left || []).length + (v.concerns || []).length + (v.deferred || []).length + (v.placeholders || []).length +
-    (v.flaky || []).length;
+    (v.flaky || []).length + (v.goal || []).length;
+  if ((v.goal || []).length) pills.push('<span class="pill p-now" title="' + esc(v.goal.join('\n')) +
+    '">сдан с остатком по цели: ' + v.goal.length + '</span>');
   if (s && rest) pills.push(s.leftoversTriaged
     ? '<span class="pill p-mut" title="' + esc(s.leftoversTriaged.note || '') + '">остаток разобран</span>'
     : '<span class="pill p-now">остаток ' + rest + ' не разобран</span>');

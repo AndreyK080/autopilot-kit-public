@@ -122,6 +122,156 @@ def test_unreadable_autopilot_state_means_not_waiting(tmp_path, text):
     assert gate.autopilot_waiting(tmp_path) is None
 
 
+def write_tickets(project: Path, tickets, finished=None) -> None:
+    folder = project / ".autopilot"
+    folder.mkdir(parents=True, exist_ok=True)
+    state = {"version": 2, "waiting": None, "finishedAt": finished, "tickets": tickets}
+    (folder / "state.js").write_text("window.STATE =\n" + json.dumps(state), encoding="utf-8")
+
+
+def test_hook_skips_gate_while_tickets_are_in_flight(tmp_path, capsys):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}, {"id": "02", "status": "in-progress"},
+                             {"id": "03", "status": "repair"}, {"id": "04", "status": "review"}])
+    assert gate.autopilot_in_flight(tmp_path) == ["02", "03"]
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0
+    assert "таски в работе (02, 03)" in capsys.readouterr().err
+    assert not gate.state_path(tmp_path).exists()  # команды не запускались
+    entry = json.loads((tmp_path / ".autopilot-kit" / "gate_log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["result"] == "skip-in-flight" and entry["tickets"] == ["02", "03"]
+    ok, _ = gate.run_gate(tmp_path)
+    assert not ok  # ручной гейт не ослаблен
+
+
+@pytest.mark.parametrize("tickets, finished", [
+    ([{"id": "01", "status": "done"}, {"id": "02", "status": "review"}, {"id": "03", "status": "pending"}], None),
+    ([{"id": "01", "status": "in-progress"}], "2026-11-15T10:00:00+03:00"),  # прогон сдан — запись устарела
+    ("не список", None),
+    ([], None),
+])
+def test_hook_runs_gate_when_nothing_is_in_flight(tmp_path, tickets, finished):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    write_tickets(tmp_path, tickets, finished)
+    assert gate.autopilot_in_flight(tmp_path) == []
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2
+
+
+def set_control(project: Path, line: str, top: bool = True) -> None:
+    path = project / ".autopilot-kit" / "project.toml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(line + "\n" + text if top else text + "\n" + line + "\n", encoding="utf-8")
+
+
+def test_thin_control_skips_hook_gate_while_run_is_active(tmp_path, capsys):
+    # D65: в тонком режиме гейт в хуке молчит, пока идёт прогон Autopilot; ручной гейт не ослаблен
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    set_control(tmp_path, 'control = "thin"')
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}])
+    assert gate.control_policy(tmp_path) == "thin" and gate.autopilot_run_active(tmp_path)
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0
+    assert "тонком режиме" in capsys.readouterr().err
+    entry = json.loads((tmp_path / ".autopilot-kit" / "gate_log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert entry["result"] == "skip-run" and entry["control"] == "thin"
+    assert not gate.state_path(tmp_path).exists()
+    ok, _ = gate.run_gate(tmp_path)
+    assert not ok
+
+
+def test_thin_control_runs_gate_without_active_run(tmp_path):
+    import time
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    set_control(tmp_path, 'control = "thin"')
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2              # прогона нет — обычный чат
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}], finished="2026-11-15T10:00:00+03:00")
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2              # прогон сдан
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}])
+    old = time.time() - gate.RUN_FRESH_SECONDS - 60
+    os.utime(tmp_path / ".autopilot" / "state.js", (old, old))
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2              # брошенный прогон
+
+
+@pytest.mark.parametrize("line, top, expected", [
+    ('control = "thin"', True, "thin"),
+    ('[program]\ncontrol = "thin"', False, "thin"),
+    ('control = "thin"', False, "full"),          # дописан после [gate] — попал в таблицу, игнорируется
+    ('control = "тонкий"', True, "full"),
+    ('control = "full"', True, "full"),
+])
+def test_control_policy_reads_top_level_or_program_table(tmp_path, line, top, expected):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    set_control(tmp_path, line, top)
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}])
+    assert gate.control_policy(tmp_path) == expected
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == (0 if expected == "thin" else 2)
+
+
+def counting_gate(project: Path, body: str = "print('ok')") -> Path:
+    """Гейт, который считает свои запуски в файле вне отпечатка дерева (каталог .autopilot-kit)."""
+    counter = project / ".autopilot-kit" / "runs.txt"
+    script = project / "count_check.py"
+    script.write_text("import pathlib\n"
+                      f"p = pathlib.Path(r'{counter}')\n"
+                      "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')\n" + body + "\n", encoding="utf-8")
+    configure(project, [f'"{sys.executable}" "{script}"'])
+    if not (project / ".git").exists():  # отпечаток дерева считается только в git-репозитории
+        def run_git(*args):
+            subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *args], cwd=project, check=True, capture_output=True)
+        run_git("init", "-q")
+        (project / ".gitignore").write_text(".autopilot-kit/\nhome/\n", encoding="utf-8")
+        run_git("add", "-A")
+        run_git("commit", "-qm", "init")
+    return counter
+
+
+def test_manual_gate_reuses_green_full_run_on_unchanged_tree(tmp_path, capsys, monkeypatch):
+    # T30.1: исполнитель, сессия этапа и check гоняли полный набор на одном и том же коде подряд
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path / "home"))
+    counter = counting_gate(tmp_path)
+    assert gate.main(["--project", str(tmp_path)]) == 0 and counter.read_text() == "1"
+    assert gate.main(["--project", str(tmp_path)]) == 0 and counter.read_text() == "1"      # повтор не запускался
+    assert "повторно не запускался" in capsys.readouterr().out
+    log = [json.loads(line) for line in (tmp_path / ".autopilot-kit" / "gate_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [e["result"] for e in log][-2:] == ["pass", "skip-unchanged"] and log[-1]["mode"] == "manual"
+    assert gate.main(["--project", str(tmp_path), "--force"]) == 0 and counter.read_text() == "2"
+    (tmp_path / "module.py").write_text("x = 1\n", encoding="utf-8")                          # код изменился
+    assert gate.main(["--project", str(tmp_path)]) == 0 and counter.read_text() == "3"
+    monkeypatch.setenv("AUTOPILOT_KIT_GATE_ALWAYS", "1")
+    assert gate.main(["--project", str(tmp_path)]) == 0 and counter.read_text() == "4"
+
+
+def test_red_gate_is_never_reused_and_full_green_covers_the_hook(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path / "home"))
+    counter = counting_gate(tmp_path, "raise SystemExit(1)")
+    assert gate.main(["--project", str(tmp_path)]) == 1 and gate.main(["--project", str(tmp_path)]) == 1
+    assert counter.read_text() == "2"                                                        # красный всегда запускается
+    counter = counting_gate(tmp_path)
+    assert gate.main(["--project", str(tmp_path)]) == 0
+    runs = counter.read_text()
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0 and counter.read_text() == runs   # хук тоже пропустил
+
+
+def test_machine_gate_lock_serialises_and_gives_up_after_wait(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path))
+    said = []
+    first = gate.machine_gate_lock(wait=0.1, out=lambda *a, **k: said.append(a[0]))
+    assert first is not None and said == []
+    second = gate.machine_gate_lock(wait=0.2, out=lambda *a, **k: said.append(a[0]))
+    assert second is None and "ждёт очереди" in said[0] and "запускается рядом" in said[1]
+    first.close()
+    third = gate.machine_gate_lock(wait=0.1, out=lambda *a, **k: None)
+    assert third is not None
+    third.close()
+    monkeypatch.setenv("AUTOPILOT_KIT_GATE_NO_QUEUE", "1")
+    assert gate.machine_gate_lock() is None
+
+
+def test_broken_state_does_not_skip_gate(tmp_path):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    (tmp_path / ".autopilot").mkdir()
+    (tmp_path / ".autopilot" / "state.js").write_text("window.STATE = {broken", encoding="utf-8")
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2
+
+
 def test_no_tests_yet_passes_only_in_hook(tmp_path):
     (tmp_path / "test_nothing.py").write_text("", encoding="utf-8")  # pytest соберёт 0 тестов → код 5
     configure(tmp_path, [f'"{sys.executable}" -m pytest -q -p no:cacheprovider'])
@@ -319,6 +469,49 @@ def test_agy_hook_does_not_block_background_error_or_waiting(tmp_path, capsys):
     write_autopilot_state(tmp_path, {"kind": "briefing", "since": "2026-10-21T20:00:00+03:00", "note": None})
     gate.hook_agy_stop(tmp_path, agy_event(tmp_path))
     assert agy_answer(capsys)["decision"] == "allow"
+
+
+def test_agy_hook_live_event_shape_app_2_32(tmp_path, capsys):
+    # D64: так событие Stop пришло от App 2.32.1 — camelCase continuationActive (false даже на нашем же продолжении),
+    # terminationReason NO_TOOL_CALL, error пустой строкой; счётчик по беседе всё равно отпускает второй провал
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    live = {"terminationReason": "NO_TOOL_CALL", "error": "", "continuationActive": False, "executionNum": 0,
+            "hookEventName": "Stop", "cwd": str(tmp_path)}
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path, **live))
+    assert agy_answer(capsys)["decision"] == "continue"
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path, **{**live, "executionNum": 1}))
+    assert "повторный провал" in agy_answer(capsys)["reason"]
+
+
+def test_agy_hook_allows_max_steps(tmp_path, capsys):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path, terminationReason="max_steps_exceeded"))
+    assert agy_answer(capsys)["decision"] == "allow"
+    assert log_results(tmp_path)[-1]["result"] == "skip-max-steps"
+
+
+def test_agy_hook_skips_during_autopilot_run_and_checks_landing(tmp_path, capsys):
+    # D64: хуки Antigravity срабатывают в каждом субагенте; пока прогон идёт, гейт не возвращает ревьюеров к работе
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}])
+    assert gate.autopilot_run_active(tmp_path)
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path, conversationId="reviewer"))
+    assert agy_answer(capsys)["decision"] == "allow"
+    assert log_results(tmp_path)[-1]["result"] == "skip-run"
+    write_tickets(tmp_path, [{"id": "01", "status": "done"}], "2026-11-15T14:04:00+03:00")  # прогон сдан
+    assert not gate.autopilot_run_active(tmp_path)
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path))
+    assert agy_answer(capsys)["decision"] == "continue"
+
+
+def test_agy_hook_abandoned_run_does_not_disable_gate(tmp_path, capsys):
+    configure(tmp_path, [py("raise SystemExit(1)", tmp_path)])
+    write_tickets(tmp_path, [{"id": "01", "status": "in-progress"}])
+    old = time.time() - gate.RUN_FRESH_SECONDS - 60
+    os.utime(tmp_path / ".autopilot" / "state.js", (old, old))
+    assert not gate.autopilot_run_active(tmp_path)
+    gate.hook_agy_stop(tmp_path, agy_event(tmp_path))
+    assert agy_answer(capsys)["decision"] == "continue"
 
 
 def test_agy_stop_hook_as_script_uses_workspace_paths_and_ascii_json(tmp_path):
@@ -680,6 +873,7 @@ def test_log_records_every_outcome(tmp_path):
     orchestrator = write_transcript(tmp_path / "o.jsonl", "<command-name>/autopilot-program</command-name>")
     gate.hook_claude_stop(tmp_path, {"stop_hook_active": False, "transcript_path": orchestrator})
     gate.main(["--project", str(tmp_path)])                                 # вручную
+    write_tickets(tmp_path, [], "2026-11-15T14:04:00+03:00")                # прогон сдан: в Antigravity гейт снова идёт (D64)
     gate.hook_agy_stop(tmp_path, agy_event(tmp_path))
     log = log_results(tmp_path)
     assert [e["result"] for e in log] == ["block", "loop-release", "pass", "skip-waiting", "skip-program-chat", "pass", "pass"]
@@ -718,7 +912,7 @@ def test_log_config_error_and_unconfigured_folder(tmp_path):
 def clean_drive_env(monkeypatch, tmp_path):
     """Ни настоящего профиля (pinned_drive читает ~/.autopilot-kit/profile.toml), ни окружения приложения."""
     monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path / "kit-home"))
-    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "ANTHROPIC_BASE_URL"):
+    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "ANTHROPIC_BASE_URL", "ANTIGRAVITY_CONVERSATION_ID"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -748,6 +942,9 @@ def test_manual_run_records_drive_host(tmp_path, monkeypatch, clean_drive_env):
     monkeypatch.delenv("CLAUDECODE")
     assert gate.main(["--project", str(tmp_path)]) == 0
     assert log_results(tmp_path)[-1]["host"] == "unknown"  # из терминала — честный ответ
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "710fadc6")  # D64: агент Antigravity запустил гейт из своего терминала
+    assert gate.main(["--project", str(tmp_path)]) == 0
+    assert log_results(tmp_path)[-1]["host"] == "agy"
 
 
 def test_manual_run_host_follows_project_pin(tmp_path, monkeypatch, clean_drive_env):
@@ -849,7 +1046,7 @@ def test_hook_skips_repeated_gate_on_unchanged_project(tmp_path, capsys):
     event = {"stop_hook_active": False}
     assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1
     assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1  # второй ход без изменений — гейт не запускался
-    assert "не менялся" in capsys.readouterr().err
+    assert "не менялись" in capsys.readouterr().err
     (project / ".autopilot").mkdir()
     (project / ".autopilot" / "program.json").write_text("{}", encoding="utf-8")  # служебные файлы программы — не изменение
     assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1
@@ -908,3 +1105,168 @@ def test_hook_commands_must_be_a_nonempty_list_and_timeout_is_overridable(tmp_pa
         gate.load_config(tmp_path)
     cfg.write_text("[gate]\ncommands = ['x']\nhook_commands = ['y']\ntimeout_seconds = 3600\nhook_timeout_seconds = 300\n", encoding="utf-8")
     assert gate.load_config(tmp_path)["hook_timeout"] == 300
+
+
+def test_manual_run_live_antigravity_beats_profile_pin(tmp_path, monkeypatch, clean_drive_env):
+    # D66: фиксация `drive` различает приводы Claude; в Antigravity журнал пишет agy, даже если на машине зафиксирован claude-gate
+    project = tmp_path / "p"
+    (project / ".autopilot-kit").mkdir(parents=True)
+    (project / ".autopilot-kit" / "project.toml").write_text(
+        'drive = "claude-gate"\n[gate]\ncommands = []\n', encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "c1")
+    assert gate.main(["--project", str(project)]) == 0
+    assert log_results(project)[-1]["host"] == "agy"
+
+
+# ── D69: таймаут хука — не провал тестов; документация и чужой pytest ──
+
+SLOW_GREEN = "import time\nprint('.......... [ 40%]', flush=True)\ntime.sleep(30)\n"
+SLOW_RED = "import time\nprint('..F....... [ 30%]', flush=True)\ntime.sleep(30)\n"
+
+
+def test_timeout_without_red_tests_says_so_and_hook_does_not_block(tmp_path):
+    configure(tmp_path, [py(SLOW_GREEN, tmp_path)], timeout=2)
+    record: dict = {}
+    ok, report = gate.run_gate(tmp_path, record=record, hook=True)
+    assert not ok and "[превышен таймаут" in report  # метка для program.py (T29.7) сохранена
+    assert "НЕ ЗАВЕРШЁН ПО ВРЕМЕНИ" in report and "дошла до 40%" in report and "чинить не нужно" in report
+    assert "ГЕЙТ НЕ ПРОЙДЕН" not in report and "hook_commands" in report and "--durations" in report
+    assert record["timeout"] is True and record["progress"] == 40 and record["red"] == 0
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0  # агента не возвращаем чинить код
+    assert not gate.state_path(tmp_path).exists()  # счётчик провалов не растёт
+    assert log_results(tmp_path)[-1]["result"] == "gate-timeout"
+
+
+def test_timeout_with_red_tests_is_still_a_failure(tmp_path):
+    configure(tmp_path, [py(SLOW_RED, tmp_path)], timeout=2)
+    record: dict = {}
+    ok, report = gate.run_gate(tmp_path, record=record, hook=True)
+    assert not ok and record["red"] == 1 and "ГЕЙТ НЕ ПРОЙДЕН" in report and "1 красных" in report
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 2
+
+
+def test_timeout_progress_counts_the_whole_output_not_the_tail():
+    out = "..F.. [ 10%]\n" + ".....\n" * 2000 + "..... [ 90%]\n"
+    progress = gate.timeout_progress(out)
+    assert progress.percent == 90 and progress.red == 1
+    assert gate.timeout_progress("просто текст") is None
+
+
+def test_hook_does_not_repeat_a_timed_out_run_after_docs_only_edit(tmp_path):
+    project = git_project(tmp_path, SLOW_GREEN)
+    configure(project, [py(SLOW_GREEN, tmp_path)], timeout=2)
+    event = {"stop_hook_active": False}
+    assert gate.hook_claude_stop(project, event) == 0
+    assert log_results(project)[-1]["result"] == "gate-timeout"
+    (project / "NOTES.md").write_text("текст\n", encoding="utf-8")  # только документация
+    assert gate.hook_claude_stop(project, event) == 0
+    assert log_results(project)[-1]["result"] == "skip-timeout-unchanged"
+    (project / "app.py").write_text("x = 2\n", encoding="utf-8")  # код изменился — прогон снова
+    assert gate.hook_claude_stop(project, event) == 0
+    assert log_results(project)[-1]["result"] == "gate-timeout"
+
+
+def test_docs_only_edit_does_not_rerun_the_hook_gate_after_green(tmp_path):
+    project = git_project(tmp_path, COUNT)
+    event = {"stop_hook_active": False}
+    assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1
+    (project / "README.md").write_text("a\n", encoding="utf-8")
+    (project / "docs").mkdir()
+    (project / "docs" / "guide.rst").write_text("b\n", encoding="utf-8")
+    assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1  # документация — гейт не запускался
+    (project / "tests_data.txt").write_text("c\n", encoding="utf-8")  # не документация — гоняем
+    assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 2
+
+
+def test_hook_ignore_can_be_changed_or_disabled(tmp_path):
+    project = git_project(tmp_path, COUNT)
+    toml = project / ".autopilot-kit" / "project.toml"
+    toml.write_text(toml.read_text(encoding="utf-8") + "hook_ignore = []\n", encoding="utf-8")
+    assert gate.hook_ignore(project) == ()
+    event = {"stop_hook_active": False}
+    assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 1
+    (project / "README.md").write_text("a\n", encoding="utf-8")
+    assert gate.hook_claude_stop(project, event) == 0 and runs(project) == 2  # документация теперь считается правкой
+    toml.write_text("[gate]\ncommands = ['x']\nhook_ignore = 5\n", encoding="utf-8")
+    assert gate.hook_ignore(project) == gate.DEFAULT_HOOK_IGNORE  # плохой конфиг — маски по умолчанию
+
+
+def test_hook_skips_full_pytest_while_foreign_pytest_runs(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("AUTOPILOT_KIT_BUSY_CHECK")
+    monkeypatch.setattr(gate, "foreign_pytest_running", lambda: 2)
+    configure(tmp_path, [py(COUNT, tmp_path) + " -m pytest"])  # pytest-команда без быстрого набора
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0
+    assert runs(tmp_path) == 0 and "уже идёт pytest" in capsys.readouterr().err
+    assert log_results(tmp_path)[-1]["result"] == "skip-busy"
+    monkeypatch.setattr(gate, "foreign_pytest_running", lambda: 0)  # чужого pytest нет — хук идёт как обычно
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0 and runs(tmp_path) == 1
+
+
+def test_busy_check_is_not_applied_with_hook_commands(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOPILOT_KIT_BUSY_CHECK")
+    monkeypatch.setattr(gate, "foreign_pytest_running", lambda: 3)
+    fast = py(COUNT, tmp_path)
+    (tmp_path / ".autopilot-kit").mkdir()
+    (tmp_path / ".autopilot-kit" / "project.toml").write_text(
+        f"[gate]\ncommands = {json.dumps([fast + ' -m pytest'])}\nhook_commands = {json.dumps([fast])}\n", encoding="utf-8")
+    assert gate.hook_claude_stop(tmp_path, {"stop_hook_active": False}) == 0 and runs(tmp_path) == 1
+
+
+def test_pytest_process_pattern():
+    match = gate.PYTEST_PROCESS.search
+    assert match('123 "C:\\p\\.venv\\Scripts\\python.exe" -m pytest -q')
+    assert match("456 /usr/bin/python3 -m pytest tests/")
+    assert match("789 /home/u/.venv/bin/pytest -q")
+    assert not match("12 python gate.py --hook claude-stop")
+    assert not match("34 python manage.py runserver")
+
+
+# ── D69: hook_scope = "changed" — хук гоняет только связанные тесты ──
+
+def scope_project(tmp_path: Path) -> Path:
+    project = git_project(tmp_path, COUNT)
+    (project / "tests").mkdir()
+    for name, body in (("test_alpha.py", "import alpha\n"), ("test_beta.py", "import beta\n")):
+        (project / "tests" / name).write_text(body, encoding="utf-8")
+    (project / "alpha.py").write_text("a = 1\n", encoding="utf-8")
+    (project / "beta.py").write_text("b = 1\n", encoding="utf-8")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "files")
+    return project
+
+
+def test_related_tests_follow_working_tree_changes(tmp_path):
+    project = scope_project(tmp_path)
+    assert gate.related_tests(project) == []  # чисто — связанных нет
+    (project / "alpha.py").write_text("a = 2\n", encoding="utf-8")
+    assert gate.related_tests(project) == ["tests/test_alpha.py"]  # модуль → тест, который его упоминает
+    (project / "tests" / "test_beta.py").write_text("import beta\n# x\n", encoding="utf-8")
+    assert gate.related_tests(project) == ["tests/test_alpha.py", "tests/test_beta.py"]
+    (project / "README.md").write_text("doc\n", encoding="utf-8")  # документация не в счёт
+    assert gate.related_tests(project, gate.DEFAULT_HOOK_IGNORE) == ["tests/test_alpha.py", "tests/test_beta.py"]
+    (project / "conftest.py").write_text("\n", encoding="utf-8")  # общая настройка — связь не определить, полный набор
+    assert gate.related_tests(project) is None
+
+
+def test_hook_scope_changed_runs_only_related_tests(tmp_path):
+    project = scope_project(tmp_path)
+    echo = py("import sys\nfrom pathlib import Path\nPath(__file__).parent.joinpath('args.txt').write_text(' '.join(sys.argv[1:]))\n",
+              tmp_path, "pt.py") + " -m pytest"
+    configure(project, [echo])
+    toml = project / ".autopilot-kit" / "project.toml"
+    toml.write_text(toml.read_text(encoding="utf-8").replace("[gate]", '[gate]\nhook_scope = "changed"'), encoding="utf-8")
+    event = {"stop_hook_active": False}
+    assert gate.hook_claude_stop(project, event) == 0 and not (tmp_path / "args.txt").exists()  # нечего запускать
+    (project / "alpha.py").write_text("a = 2\n", encoding="utf-8")
+    assert gate.hook_claude_stop(project, event) == 0
+    assert (tmp_path / "args.txt").read_text() == "-m pytest tests/test_alpha.py"
+    assert log_results(project)[-1]["scope"] == ["tests/test_alpha.py"]
+    assert gate.run_gate(project)[0]  # ручной гейт — полный, без выборки
+    assert (tmp_path / "args.txt").read_text() == "-m pytest"
+
+
+def test_hook_scope_must_be_known(tmp_path):
+    (tmp_path / ".autopilot-kit").mkdir()
+    (tmp_path / ".autopilot-kit" / "project.toml").write_text("[gate]\ncommands = ['x']\nhook_scope = 'x'\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="hook_scope"):
+        gate.load_config(tmp_path)

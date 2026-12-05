@@ -227,3 +227,13 @@ def test_stage_rules_and_pane_reminder_forbid_the_computer_browser():
     for text in (program.STAGE_RULES, gate.PANE_REMINDER):
         assert "браузере компьютера" in text and "webbrowser" in text and "Invoke-Item" in text
         assert "T21.15" in text
+
+
+def test_program_skill_has_antigravity_section():
+    # D66: в Antigravity этап — субагент self с заданием agy-prompt, без инструментов приложения Claude
+    text = (commands.KIT_ROOT / "skills" / "autopilot-program" / "SKILL.md").read_text(encoding="utf-8")
+    section = text[text.index("## 10. Antigravity"):]
+    for phrase in ("ANTIGRAVITY_CONVERSATION_ID", "program.py agy-prompt <ID>", "TypeName = self", "verbatim",
+                   "--answer", "check --record", "skip\n§4's pool and §5a", "go to §10"[:0]):
+        assert phrase in section, phrase
+    assert "go to §10" in text

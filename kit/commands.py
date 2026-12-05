@@ -12,6 +12,7 @@ from kit import fsutil, profile, render, seams, upstream
 PIN_FILE = Path(__file__).parent / "data" / "upstream.pin"
 KIT_ROOT = Path(os.path.abspath(__file__)).parent.parent  # не resolve: сетевой диск P: превратился бы в UNC, а cmd.exe в нём не работает
 OWN_SKILLS_DIR = KIT_ROOT / "skills"
+AGY_OWN_SKILLS = {"autopilot-init", "autopilot-program"}  # D64, D66: навыка ролей в Antigravity нет — роли в .agents/agents
 
 
 def kit_path_file() -> Path:
@@ -67,6 +68,8 @@ def install_own_skills(skills_dir: Path = OWN_SKILLS_DIR) -> list[str]:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for skill in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
         for base in (t.parent for t in upstream.default_targets()):
+            if base == upstream.agy_skills_dir() and skill.name not in AGY_OWN_SKILLS:
+                continue
             target = base / skill.name
             if target.exists():
                 if upstream.hash_tree(target) == upstream.hash_tree(skill):
@@ -118,6 +121,9 @@ def cmd_install(url: str = upstream.REPO_URL, pin_file: Path = PIN_FILE) -> int:
         if not lock or lock["commit"] != commit or lock["files"] != hashes:
             upstream.write_lock(commit, hashes, source=url)
         stage_message = upstream.install_stage_copy(src)
+        agy_stage = upstream.install_agy_stage_copy(src)
+        if agy_stage:
+            stage_message += "\n" + agy_stage
     finally:
         if not vend:  # копию в vendor не удаляем
             _cleanup(src)
@@ -307,6 +313,9 @@ def cmd_update(url: str = upstream.REPO_URL, pin_file: Path = PIN_FILE, assume_y
         if url == upstream.REPO_URL:  # D56: репозиторий kit хранит ту версию оригинала, на которой проверены швы
             print(f"Копия оригинала обновлена: {upstream.vendor_write(src, head, url)}")
         print(upstream.install_stage_copy(src))
+        agy_stage = upstream.install_agy_stage_copy(src)
+        if agy_stage:
+            print(agy_stage)
     finally:
         _cleanup(src)
     print("Обновлено.")

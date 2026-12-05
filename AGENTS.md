@@ -1,7 +1,7 @@
 # Autopilot Kit — правила для агента, работающего с репозиторием
 
 Надстройка над [оригинальным Autopilot](https://github.com/nick-vels/skills) (автор Nick Vels, MIT) для Claude Desktop/Code, Codex и
-Claude Desktop с гейтвеем организации. Одна ветка `main`, одно ядро, три привода — см. [docs/DRIVES.md](docs/DRIVES.md);
+Claude Desktop с гейтвеем организации и Google Antigravity. Одна ветка `main`, одно ядро — см. [docs/DRIVES.md](docs/DRIVES.md) и [docs/ANTIGRAVITY.md](docs/ANTIGRAVITY.md);
 чем kit отличается от оригинала — [docs/DIFF_FROM_UPSTREAM.md](docs/DIFF_FROM_UPSTREAM.md).
 
 ## Если тебя просят установить kit

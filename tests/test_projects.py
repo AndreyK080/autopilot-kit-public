@@ -217,3 +217,40 @@ def test_gate_time_rows_use_hook_timeout_when_fast_set_exists(home, tmp_path):
     toml.write_text("[gate]\ncommands = ['x']\nhook_commands = ['y']\nhook_timeout_seconds = 1500\n", encoding="utf-8")
     rows = projects.gate_time_rows(root, projects.gate.load_config(root))
     assert rows and "hook_timeout_seconds" in rows[0][2]
+
+
+@pytest.mark.parametrize("text, level, needle", [
+    ('[gate]\ncommands = []\n', projects.OK, "full"),
+    ('control = "thin"\n[gate]\ncommands = []\n', projects.OK, "thin"),
+    ('[program]\ncontrol = "thin"\n', projects.OK, "thin"),
+    ('[gate]\ncommands = []\ncontrol = "thin"\n', projects.WARN, "[gate]"),
+    ('control = "slim"\n', projects.WARN, "ожидается `full` или `thin`"),
+])
+def test_control_row_reports_mode_and_misplaced_key(tmp_path, text, level, needle):
+    # D65: ключ `control` после таблицы [gate] молча игнорируется — doctor об этом говорит
+    (tmp_path / ".autopilot-kit").mkdir()
+    (tmp_path / ".autopilot-kit" / "project.toml").write_text(text, encoding="utf-8")
+    got_level, message = projects.control_row(tmp_path)
+    assert got_level == level and needle in message
+    assert projects.control_row(tmp_path / "нет") == (projects.OK, "full (project.toml нет или не разбирается)")
+
+
+def test_doctor_warns_when_hook_runs_time_out_and_no_fast_set(home, tmp_path):
+    # D69: хук в проекте стабильно падает по времени, а hook_commands не задан — об этом напоминает doctor
+    from datetime import datetime, timedelta, timezone
+    root = moved_project(tmp_path)
+    now = datetime.now(timezone.utc)
+
+    def entry(age_h, code):
+        return json.dumps({"at": (now - timedelta(hours=age_h)).isoformat(), "mode": "hook", "result": "gate-timeout",
+                           "commands": [{"command": "x", "code": code, "seconds": 600.0}]})
+
+    (root / ".autopilot-kit" / "gate_log.jsonl").write_text(
+        "\n".join([entry(1, None), entry(2, None), entry(3, 0), entry(30, None)]) + "\n", encoding="utf-8")
+    assert projects.hook_timeout_runs(root, now) == 2
+    toml = root / ".autopilot-kit" / "project.toml"
+    toml.write_text("[gate]\ncommands = ['x']\n", encoding="utf-8")
+    rows = projects.gate_time_rows(root, projects.gate.load_config(root), now)
+    assert rows and rows[-1][1] == projects.WARN and "2 запусков" in rows[-1][2] and "hook_commands" in rows[-1][2]
+    toml.write_text("[gate]\ncommands = ['x']\nhook_commands = ['y']\n", encoding="utf-8")
+    assert projects.gate_time_rows(root, projects.gate.load_config(root), now) == []

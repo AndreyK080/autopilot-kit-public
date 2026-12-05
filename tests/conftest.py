@@ -39,3 +39,9 @@ def remote(tmp_path):
 def no_dashboard_server(monkeypatch):
     """program.py в тестах не поднимает фоновый сервер дашборда (D25)."""
     monkeypatch.setenv("AUTOPILOT_KIT_NO_SERVE", "1")
+
+
+@pytest.fixture(autouse=True)
+def _no_busy_check(monkeypatch):
+    """Сами тесты идут под pytest — проверка «рядом идёт чужой pytest» (D69) в них выключена; её тесты включают её обратно."""
+    monkeypatch.setenv("AUTOPILOT_KIT_BUSY_CHECK", "0")

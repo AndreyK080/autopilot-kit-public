@@ -43,12 +43,33 @@ def merge_settings(existing: dict, new: dict) -> dict:
     return result
 
 
+def _is_kit_agy_hook(definition) -> bool:
+    commands = [h.get("command", "") for h in definition.get("Stop", []) if isinstance(h, dict)] \
+        if isinstance(definition, dict) else []
+    return any("gate.py" in c and "--hook agy-stop" in c for c in commands)
+
+
 def merge_agy_hooks(existing: dict, new: dict) -> dict:
-    """Хуки Antigravity добавляются по имени; хук с тем же именем у владельца не трогаем."""
+    """Хуки Antigravity добавляются по имени; хук владельца с тем же именем не трогаем.
+    Свой прежний хук гейта (команда с `--hook agy-stop`) обновляем: в старых шаблонах путь стоял в кавычках (D64)."""
     result = copy.deepcopy(existing)
     for name, definition in new.items():
-        result.setdefault(name, definition)
+        if name in result and _is_kit_agy_hook(result[name]) and _is_kit_agy_hook(definition):
+            result[name] = definition
+        else:
+            result.setdefault(name, definition)
     return result
+
+
+def _agy_hook_text(text: str, home: str) -> tuple[str, str | None]:
+    """D64: App Antigravity 2.32 на Windows молча не запускает команду хука с двойными кавычками, поэтому в шаблоне
+    путь без кавычек. Если в пути домашней папки есть пробел, без кавычек команда сломается — тогда кавычки и предупреждение."""
+    if " " not in home:
+        return text, None
+    plain = f"python {home}/.autopilot-kit/bin/gate.py"
+    quoted = f'python \\"{home}/.autopilot-kit/bin/gate.py\\"'
+    return text.replace(plain, quoted), ("ВНИМАНИЕ: в пути домашней папки есть пробел — команда хука Antigravity в кавычках; "
+                                         "App 2.32 такие команды на Windows молча пропускает (D64)")
 
 
 def _write_new_beside(target: Path, text: str) -> Path:
@@ -67,6 +88,10 @@ def init_project(template: str, path: Path) -> list[str]:
     for file in sorted(p for p in source.rglob("*") if p.is_file()):
         rel = file.relative_to(source).as_posix()
         text = file.read_text(encoding="utf-8").replace(HOME_PLACEHOLDER, home)
+        if rel == AGY_HOOKS:
+            text, warning = _agy_hook_text(text, home)
+            if warning:
+                report.append(warning)
         target = Path(path) / rel
         if not target.exists():
             fsutil.write_with_backup(target, text)

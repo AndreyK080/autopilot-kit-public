@@ -23,9 +23,17 @@ def lock_path() -> Path:
     return kit_home() / ".autopilot-kit" / "upstream.lock.json"
 
 
+def agy_skills_dir() -> Path:
+    """Глобальные навыки Antigravity App (документация App 2.32: `~/.gemini/config/skills/<навык>/`), D64."""
+    return kit_home() / ".gemini" / "config" / "skills"
+
+
 def default_targets() -> list[Path]:
     home = kit_home()
-    return [home / ".claude" / "skills" / "autopilot", home / ".agents" / "skills" / "autopilot"]
+    targets = [home / ".claude" / "skills" / "autopilot", home / ".agents" / "skills" / "autopilot"]
+    if (home / ".gemini").is_dir():  # D64: Antigravity установлен — навык Autopilot нужен и ему
+        targets.append(agy_skills_dir() / "autopilot")
+    return targets
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
@@ -173,6 +181,14 @@ def install_stage_copy(src: Path, target: Path | None = None) -> str:
     (target / STAGE_MARKER).write_text("копия Autopilot для /autopilot-program; пересоздаётся kit install\n",
                                        encoding="utf-8")
     return f"копия для этапов: {target}"
+
+
+def install_agy_stage_copy(src: Path) -> str | None:
+    """D66: копия для этапов и в глобальных навыках Antigravity — `autopilot` там только для человека
+    (disable-model-invocation), субагент-этап программы вызывает `autopilot-stage`. Без `~/.gemini` — ничего."""
+    if not (kit_home() / ".gemini").is_dir():
+        return None
+    return install_stage_copy(src, agy_skills_dir() / STAGE_NAME)
 
 
 def remove_stage_copy(target: Path | None = None) -> str | None:

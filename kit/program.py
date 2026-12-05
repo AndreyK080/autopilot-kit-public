@@ -44,6 +44,7 @@
   orchestrator --session SID [--usage <JSON get_usage>]         # id чата оркестратора — его будит сторож (D31);
                                                              # --usage авторитетно подтверждает привод (T19.8)
   setup-check                                                # настроена ли папка проекта для kit: гейт, хуки, правила, git (D39)
+  backlog add --from S --text T (--to СТАДИЯ | --dropped-by КТО) | backlog list | backlog check   # остаток с этапом или «снято» (T24.2)
   pool add SID | pool drop SID | pool release SID | pool take [--json] | pool need | pool list | pool-prompt   # резерв сессий этапов (D31); drop — убрать мёртвую
                                                              # take --json: сначала сессия сданного этапа для очистки (D40), затем резерв
   signal ID                                                  # сообщение резервной сессии: задание этапа (D31)
@@ -175,6 +176,28 @@ def active_stage(data: dict) -> dict | None:
 
 def next_pending(data: dict) -> dict | None:
     return next((s for s in data["stages"] if s["status"] == "pending"), None)
+
+
+def stages_in_plan_order(stages: list[dict], order: dict[str, int]) -> list[dict]:
+    """Ставит ждущие этапы в порядок плана; начатые, сданные и этапы вне плана остаются на местах.
+
+    Порядок массива — это порядок выполнения (`next_pending` берёт первый `pending`), поэтому этап,
+    добавленный в конец (обычно этап долга `<ID>f` из §5b навыка), без перестановки выполнился бы
+    последним в программе, хотя план ставит его сразу за исходным этапом.
+    """
+    fixed = {i for i, s in enumerate(stages) if s["status"] != "pending" or s["id"] not in order}
+    free = [i for i in range(len(stages)) if i not in fixed]
+    moving = sorted((s for i, s in enumerate(stages) if i not in fixed), key=lambda s: order[s["id"]])
+    out = list(stages)
+    for slot, stage in zip(free, moving):
+        out[slot] = stage
+    return out
+
+
+def dependencies_hold(stages: list[dict]) -> bool:
+    """Ни один этап не стоит раньше этапа, от которого зависит."""
+    pos = {s["id"]: i for i, s in enumerate(stages)}
+    return all(pos.get(d, -1) < pos[s["id"]] for s in stages for d in (s.get("dependsOn") or []))
 
 
 def is_last(data: dict, stage: dict) -> bool:
@@ -322,7 +345,10 @@ def cmd_stage_accept(root: Path, sid: str, note: str | None) -> str:
         raise ProgramError(f"этап {sid} не провален")
     stage.update(status="passed", autoAccepted=True, finishedAt=stage.get("finishedAt") or now(),
                  note=note or "принят автоматически (D30): провалы — в этап долга с повторной слепой приёмкой")
+    carried = carry_leftovers(root, data, stage)
     save(root, data)
+    if carried:
+        return f"этап {sid} принят автоматически; остаток разнесён — {carried}"
     return f"этап {sid} принят автоматически; разберите остаток: `program.py leftovers {sid}`"
 
 
@@ -378,6 +404,55 @@ def cmd_job(root: Path, action: str, label: str | None, probe: str | None, until
     text = (f"задача {label} под наблюдением сторожа до {until}: проверка каждые 15 мин, упала — этап будят; "
             "срок вышел, а этап не сдан — будят тоже (продли `job set` или `job clear`)")
     return text + "".join(f"\nВНИМАНИЕ: {n}" for n in notes)
+
+
+HOLD_MAX_HOURS = 48  # дольше — уже не ожидание окна, а остановка: это пауза программы или вопрос владельцу
+
+
+def cmd_hold(root: Path, action: str, reason: str | None, until: str | None) -> str:
+    """Ожидание внешнего события идущим этапом (T29.8): окно сервера от оркестратора, окно по расписанию, сброс лимита.
+
+    Прогон в это время молчит не потому, что прерван: сторож не будит этап, пока ожидание записано и срок не вышел.
+    Запись устаревает сама, как только прогон сдвинулся (`state.js` обновился после записи); срок вышел — действуют
+    обычные правила тишины. Это не ожидание владельца (для него `ap.py ask`) и не долгая работа (для неё `job set`).
+    """
+    data = load(root)
+    if action == "show":
+        return json.dumps(data.get("hold"), ensure_ascii=False, indent=2)
+    if action == "clear":
+        had = data.pop("hold", None)
+        save(root, data)
+        return "ожидание снято" if had else "ожидания не было"
+    stage = active_stage(data)
+    if stage is None:
+        raise ProgramError("hold set: нет идущего этапа")
+    if not reason or not until:
+        raise ProgramError("hold set требует --reason (чего ждёшь и от кого) и --until (срок ISO, когда ждать уже нельзя)")
+    moment = _instant(until)
+    if moment.year == 1 or moment.tzinfo is None:
+        raise ProgramError(f"--until: нужна дата ISO с часовым поясом, например 2026-11-22T23:45:00-05:00: {until}")
+    ahead = (moment - datetime.now(timezone.utc)).total_seconds() / 3600
+    if ahead <= 0:
+        raise ProgramError(f"--until уже в прошлом ({until})")
+    if ahead > HOLD_MAX_HOURS:
+        raise ProgramError(f"--until дальше {HOLD_MAX_HOURS} ч: такое ожидание — пауза программы или вопрос владельцу, не hold")
+    data["hold"] = {"stage": stage["id"], "reason": reason, "until": until, "since": now()}
+    save(root, data)
+    return (f"этап {stage['id']} ждёт до {until}: {reason} — сторож не будит до срока; продолжил работу раньше — "
+            "`hold clear` (запись устареет и сама, когда прогон сдвинется)")
+
+
+def active_hold(data: dict, stage: dict, run: dict | None) -> dict | None:
+    """Действующее ожидание этого этапа: срок не вышел и прогон не двигался после записи."""
+    hold = data.get("hold")
+    if not isinstance(hold, dict) or hold.get("stage") != stage["id"]:
+        return None
+    if _instant(hold.get("until") or "") <= datetime.now(timezone.utc):
+        return None
+    moved = _instant((run or {}).get("updatedAt") or "")
+    if moved.year > 1 and moved > _instant(hold.get("since") or "") + timedelta(minutes=1):
+        return None
+    return hold
 
 
 def cmd_owner_task(root: Path, action: str, text: str | None, stage: str | None,
@@ -674,8 +749,78 @@ def parse_plan(text: str) -> dict:
     return plan
 
 
-def check_plan(plan: dict) -> dict:
-    """Ошибки — план не загрузится; предупреждения — загрузится, но этапу будет хуже."""
+DEBT_POLICIES = ("run", "t0")
+DEBT_T0 = ("Это этап долга (D61) — список правок, а не новая функция. Веди прогон как T0 глубины `strict`: один таск, один "
+           "исполнитель, все пункты долга — его критерии приёмки; спецификация — короткая (задача, решение по строке на пункт), "
+           "без новых возможностей `A##`; точечного ревью нет — код смотрит ревью ветки. Слепой приёмке дай только пункты "
+           "долга из этого задания: по каждому — сделано, частично или нет; остальное в проекте она не пересматривает.")
+
+
+CONTROL_POLICIES = ("full", "thin")
+
+
+def control_policy(root: Path) -> str:
+    """Режим надстройки проекта (D65): `full` — прежнее поведение; `thin` — гейт в хуке молчит во время прогона, этап
+    сдаётся по жёстким причинам, остаток едет в следующий этап. Ключ `control` в `.autopilot-kit/project.toml`: верхний
+    или в `[program]`. `thin` включает в себя `acceptance = "goal"` и `debt = "t0"`. Тот же разбор — в `gate.py`."""
+    try:
+        data = tomllib.loads((Path(root) / ".autopilot-kit" / "project.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "full"
+    program = data.get("program")
+    value = data.get("control") or (program.get("control") if isinstance(program, dict) else None)
+    return value if value in CONTROL_POLICIES else "full"
+
+
+def debt_policy(root: Path) -> str:
+    """Как идёт этап долга (T27.4, D61): `run` — обычным прогоном (прежнее поведение); `t0` — оркестратор заводит его
+    размером T0, и задание велит вести его одним таском. Ключ `debt` в `.autopilot-kit/project.toml`: верхний или в `[program]`."""
+    try:
+        data = tomllib.loads((Path(root) / ".autopilot-kit" / "project.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "run"
+    if control_policy(root) == "thin":  # D65: тонкий режим включает долг одним таском
+        return "t0"
+    value = data.get("debt") or (data.get("program") or {}).get("debt")
+    return value if value in DEBT_POLICIES else "run"
+
+
+def is_debt_stage(ids, sid: str, title: str | None = None) -> bool:
+    """Этап долга: ID — это ID другого этапа плана плюс `f` (повторный долг — `g`, `h`: `W3f`, `W3g`), либо название
+    начинается с «Долг». Другие буквы — части этапа (`G1b` в проект S), не долг."""
+    if (title or "").strip().lower().startswith("долг"):
+        return True
+    return len(sid) > 1 and sid[-1] in "fgh" and sid[:-1] in set(ids) - {sid}
+
+
+def small_neighbours(plan: dict) -> list[tuple[str, str]]:
+    """Пары соседних этапов плана, которые в тонком режиме стоит объединить (D65 п.4): оба T0–T1, оба не долг, результат
+    одного вида, и между ними ничего не стоит — ни вопроса владельцу «до второго этапа», ни живого замера у первого.
+
+    Каждый этап платит свою приёмку, память и сдачу почти независимо от числа тасков, поэтому два мелких этапа подряд
+    дороже одного среднего."""
+    ids = [s["id"] for s in plan["stages"]]
+    gated = {q["stage"] for q in plan["questions"]}
+    small = lambda st: (st.get("size") or "").split()[0].upper() in ("T0", "T1") if st.get("size") else False
+    pairs = []
+    for first, second in zip(plan["stages"], plan["stages"][1:]):
+        if not (small(first) and small(second)):
+            continue
+        if is_debt_stage(ids, first["id"], first.get("title")) or is_debt_stage(ids, second["id"], second.get("title")):
+            continue
+        if (first.get("deliverable") or "").lower() != (second.get("deliverable") or "").lower():
+            continue
+        if second["id"] in gated or any(c.lower().startswith(LIVE_PREFIX.lower()) for c in first["criteria"]):
+            continue
+        pairs.append((first["id"], second["id"]))
+    return pairs
+
+
+def check_plan(plan: dict, debt_t0: bool = False, thin: bool = False) -> dict:
+    """Ошибки — план не загрузится; предупреждения — загрузится, но этапу будет хуже.
+
+    debt_t0 — в проекте включён долг одним таском (T27.4): этап долга крупнее T0 получает предупреждение.
+    thin — тонкий режим (D65): соседние мелкие этапы получают подсказку объединить их."""
     errors, warnings = [], []
     if not plan["program"].get("goal") and not plan.get("title"):
         errors.append("нет цели программы («## Программа» → «- Цель:»)")
@@ -699,6 +844,9 @@ def check_plan(plan: dict) -> dict:
             errors.append(f"{sid}: «Размер» — T0, T1, T2 или T3 (больше T3 в один прогон не помещается — разбейте этап)")
         elif size == "T3":
             warnings.append(f"{sid}: размер T3 — предел одного прогона; лучше разбить на два этапа")
+        if debt_t0 and size in SIZES and size != "T0" and is_debt_stage([x["id"] for x in plan["stages"]], sid, s.get("title")):
+            warnings.append(f"{sid}: этап долга размером {size} — в проекте долг идёт одним таском T0 (`debt = \"t0\"`, D61); "
+                            "больше — только если правок заведомо больше ~3 тыс. строк, и тогда назовите причину в цели этапа")
         for d in s["dependsOn"]:
             if d not in seen:
                 errors.append(f"{sid}: зависит от {d} — такого этапа выше нет")
@@ -706,10 +854,25 @@ def check_plan(plan: dict) -> dict:
             warnings.append(f"{sid}: нет «Не входит» — рамки размыты, прогон может разрастись")
         if not s.get("sources"):
             warnings.append(f"{sid}: нет «Источники» — прогон не узнает, какие документы читать")
+        for c in s["criteria"]:
+            if c.lower().startswith(LIVE_PREFIX.lower()) and not (re.search(r"где", c, re.I) and re.search(r"когда", c, re.I)):
+                warnings.append(f"{sid}: «{c[:60]}…» — у живого замера нет «где» и «когда»: приёмка его не проверит, он станет «частично»")
         vague = [c for c in s["criteria"] if len(c.split()) < 3]
         if vague:
             warnings.append(f"{sid}: слишком короткий критерий: «{vague[0]}» — нужен проверяемый (команда, тест, поведение)")
         seen.append(sid)
+    for c in plan["constraints"]:  # T27.3: пометка «[W2] …» делает ограничение требованием этапа; опечатка в ID её ломает
+        match = CONSTRAINT_MARK.match(c.strip())
+        ids = [p for p in re.split(r"[,\s]+", match.group(1).strip()) if p] if match else []
+        unknown = [i for i in ids if i not in seen]
+        if ids and unknown and any(i in seen for i in ids):
+            warnings.append(f"ограничение «{c[:60]}…»: в пометке этапы {', '.join(unknown)}, которых нет в плане — "
+                            "пометка не сработает, ограничение уйдёт в общие правила")
+    if thin and not errors:
+        for first, second in small_neighbours(plan):
+            warnings.append(f"{second}: мелкий этап сразу за мелким {first} — в тонком режиме объедините их в один этап T2 (D65): "
+                            "каждый этап платит свою приёмку и сдачу; оставьте раздельно, только если между ними нужен "
+                            "вопрос владельцу, разрешение или живой замер — и тогда запишите его в план")
     qids: list[str] = []
     for q in plan["questions"]:
         if q["id"] in qids:
@@ -723,8 +886,38 @@ def check_plan(plan: dict) -> dict:
             "questions": len(plan["questions"])}
 
 
-def cmd_plan_check(path: Path) -> dict:
-    return check_plan(parse_plan(Path(path).read_text(encoding="utf-8")))
+def queue_after_load(stages: list[dict], plan: dict) -> tuple[list[str], list[str], bool]:
+    """Очередь ждущих этапов сейчас и какой она станет после `plan-load` этого плана (T26.2); третий элемент —
+    False, если перестановка поставила бы этап раньше его зависимости и `plan-load` оставит порядок как есть."""
+    have = {s["id"] for s in stages}
+    deps = {p["id"]: p["dependsOn"] for p in plan["stages"]}
+    future = [{"id": s["id"], "status": s["status"],
+               "dependsOn": deps[s["id"]] if s["status"] == "pending" and s["id"] in deps else s.get("dependsOn") or []}
+              for s in stages]
+    future += [{"id": p["id"], "status": "pending", "dependsOn": p["dependsOn"]} for p in plan["stages"] if p["id"] not in have]
+    reordered = stages_in_plan_order(future, {p["id"]: i for i, p in enumerate(plan["stages"])})
+    holds = dependencies_hold(reordered)
+    pending = lambda items: [s["id"] for s in items if s["status"] == "pending"]
+    return pending(stages), pending(reordered if holds else future), holds
+
+
+def cmd_plan_check(path: Path, root: Path | None = None) -> dict:
+    plan = parse_plan(Path(path).read_text(encoding="utf-8"))
+    result = check_plan(plan, debt_t0=root is not None and debt_policy(root) == "t0",
+                        thin=root is not None and control_policy(root) == "thin")
+    if root is not None and result["ok"] and program_path(root).exists():
+        # T26.2: порядок выполнения = порядок разделов плана — показать очередь до записи, а не после
+        now_queue, after, holds = queue_after_load(load(root)["stages"], plan)
+        result["queue"] = {"now": now_queue, "afterLoad": after}
+        if not holds:
+            result["warnings"].append("порядок ждущих этапов не будет приведён к плану: перестановка поставила бы этап "
+                                      "раньше его зависимости — `plan-load` оставит очередь как есть")
+        elif after[:len(now_queue)] != now_queue:
+            result["warnings"].append(
+                "`plan-load` изменит порядок выполнения ждущих этапов (он берётся из порядка разделов плана): сейчас "
+                f"{' → '.join(now_queue) or '—'}; станет {' → '.join(after)}. Если порядок закреплён решением владельца — "
+                "переставьте разделы в плане до загрузки")
+    return result
 
 
 def cmd_plan_load(root: Path, path: Path) -> list[str]:
@@ -771,6 +964,21 @@ def cmd_plan_load(root: Path, path: Path) -> list[str]:
                                       "stage": stage, "answer": None, "by": None, "at": None})
         elif asked[q["id"]].get("answer") is None:
             asked[q["id"]].update(question=q["question"], recommended=q["recommended"], stage=stage)
+    order = {p["id"]: i for i, p in enumerate(plan["stages"])}
+    before = list(data["stages"])
+    reordered = stages_in_plan_order(before, order)
+    if [s["id"] for s in reordered] != [s["id"] for s in before]:
+        if dependencies_hold(reordered):
+            was = {s["id"]: i for i, s in enumerate(before)}
+            moved = [(s["id"], was[s["id"]] + 1, i + 1) for i, s in enumerate(reordered) if was[s["id"]] != i]
+            ahead = [f"{sid}: {a}→{b}" for sid, a, b in moved if b < a]
+            data["stages"] = reordered
+            lines.append("порядок ждущих этапов приведён к плану: "
+                         + (", ".join(ahead) if ahead else "переставлены без опережения")
+                         + f" (перемещено {len(moved)})")
+        else:
+            lines.append("предупреждение: порядок ждущих этапов не приведён к плану — "
+                         "перестановка поставила бы этап раньше его зависимости")
     save(root, data)
     lines.append(f"вопросов в плане: {len(plan['questions'])}; без ответа: {len(open_questions(data))}")
     lines += [f"предупреждение: {w}" for w in result["warnings"]]
@@ -931,6 +1139,26 @@ def run_gate(root: Path, allow_no_tests: bool = False) -> tuple[bool | None, str
     return out.returncode == 0, (out.stdout + out.stderr)[-GATE_TAIL:]
 
 
+STRONG_SHARE = 1 / 3  # ориентир ядра: «most tickets обычная»; больше трети сильных — повод перечитать план
+
+
+def strong_tickets(run: dict | None) -> tuple[int, int]:
+    """(сильных, всего) среди плановых тасков прогона; F-таски не считаются — они сильные по правилу ядра."""
+    planned = [t for t in (run or {}).get("tickets") or []
+               if isinstance(t, dict) and not str(t.get("id", "")).upper().startswith("F")]
+    strong = sum(1 for t in planned if str(t.get("model") or "").strip().lower().startswith("сильн"))
+    return strong, len(planned)
+
+
+GATE_TIMEOUT_MARK = "[превышен таймаут"  # так gate.py помечает команду, убитую по пределу времени
+
+
+def gate_timed_out(output: str) -> bool:
+    """Гейт не прошёл из-за предела времени, а не из-за красных тестов (T29.7): на машине с двумя программами
+    полный набор одной не укладывается в свой `timeout_seconds`, пока идут тесты другой."""
+    return GATE_TIMEOUT_MARK in (output or "")
+
+
 def flaky_since(root: Path, started: str | None) -> list[str]:
     """Нестабильные тесты, которые гейт отметил после старта этапа (.autopilot-kit/flaky.json, D41)."""
     try:
@@ -986,20 +1214,60 @@ def evaluate(root: Path, data: dict, stage: dict, with_gate: bool = True) -> dic
     gates = run.get("gates") or {}
     names = {"G2": "покрытие спецификации", "G3": "трасса плана", "G4": "слепая приёмка"}
     for gid, name in names.items():
-        if gid in gates and not gates[gid].get("ok"):
+        if gid != "G4" and gid in gates and not gates[gid].get("ok"):
             reasons.append(f"{gid} ({name}) не пройден")
     if "G4" not in gates:
         reasons.append("слепой приёмки (G4) не было")
+    g4_red = "G4" in gates and not gates["G4"].get("ok")  # ядро ставит G4 красным ровно при расхождениях (ap.py blind)
     mismatches = (run.get("blind") or {}).get("mismatches") or []
+    wording: list[str] = []
+    live_checks: list[str] = []
+    goal_left: list[str] = []
+    if acceptance_policy(root) == "goal":
+        goal = []
+        for m in mismatches:
+            kind = classify_mismatch(m)
+            (wording if kind == "wording" else live_checks if kind == "live" else goal).append(m)
+        mismatches = goal
+    if control_policy(root) == "thin":
+        # D65: ядро уже посмотрело дважды и сдало прогон с оговоркой — расхождения по цели этап не валят и круга
+        # ремонта не вызывают, а уходят в остаток (T29.3 везёт их в задание следующего этапа)
+        goal_left, mismatches = mismatches, []
+    softened = bool(wording or live_checks or goal_left)
+    if g4_red and (mismatches or not softened):
+        # T29.6: красный G4 — причина провала, только если есть расхождения, которые политика проекта считает
+        # провальными, или красный G4 ничем не объяснён; иначе это тот же остаток, что уже разложен по группам
+        reasons.append(f"G4 ({names['G4']}) не пройден")
+    elif g4_red:
+        warnings.append("G4 красный у прогона: расхождения приёмки ушли в остаток по политике проекта")
     reasons.extend(f"расхождение слепой приёмки: {m}" for m in mismatches)
     # T21.1: документный прогон (deliverable docs у прогона или у этапа плана) не обязан иметь тесты —
     # пустой сбор pytest не провал вердикта, как в хуке по D14
     docs = run.get("deliverable") == "docs" or stage.get("deliverable") == "docs"
     gate_ok, gate_out = run_gate(root, allow_no_tests=docs) if with_gate else (None, "гейт не запускался (--no-gate)")
+    timed_out = False
+    if gate_ok is False and gate_timed_out(gate_out):
+        # T29.7: предел времени — не падение тестов; один повтор, прежде чем что-то решать
+        gate_ok, gate_out = run_gate(root, allow_no_tests=docs)
+        if gate_ok:
+            warnings.append("гейт прошёл со второго запуска: первый не уложился в предел времени (машина была занята)")
+        elif gate_timed_out(gate_out):
+            timed_out = True
+    if timed_out and not reasons:
+        # других причин нет — этап не провален и ремонта не требует: проверку надо повторить, когда машина освободится
+        return {**base, "verdict": "gate_timeout", "gate": gate_out,
+                "why": "гейт проекта дважды не уложился в предел времени (`timeout_seconds`), падений тестов не видно — "
+                       "это не провал этапа: повторите `check`, когда на машине не идут тесты другой программы, "
+                       "или увеличьте предел; ремонт этапу не нужен"}
     if gate_ok is False:
-        reasons.append("гейт проекта не пройден")
+        reasons.append("гейт проекта не уложился в предел времени (не падение тестов)" if timed_out
+                       else "гейт проекта не пройден")
     elif gate_ok is None:
         warnings.append(gate_out)
+    strong, planned = strong_tickets(run)
+    if planned >= 3 and strong / planned > STRONG_SHARE:
+        warnings.append(f"сильных тасков {strong} из {planned} плановых — больше трети: исполнители шли на самой дорогой "
+                        "модели; сильная — для фундамента, названного риска и трудного алгоритма (T29.9)")
     landed = landing_after(root, stage.get("baseCommit"))
     if landed is False:
         reasons.append(f"после старта этапа нет коммита «{LANDING_SUBJECT}»")
@@ -1022,6 +1290,8 @@ def evaluate(root: Path, data: dict, stage: dict, with_gate: bool = True) -> dic
         "result": run.get("result"), "deliverable": run.get("deliverable"), "tests": run.get("tests"),
         "assumptions": (run.get("debt") or {}).get("assumptions") or [],
         "concerns": run.get("concerns") or [], "left": run.get("report") or [],
+        "wording": wording, "live": live_checks, "goal": goal_left,
+        "control": control_policy(root),
         "flaky": flaky_since(root, stage.get("startedAt")),
         "gate": gate_out if gate_ok is False else None, "nextStep": step,
     }
@@ -1036,10 +1306,14 @@ def cmd_check(root: Path, sid: str | None, record: bool, with_gate: bool) -> dic
     if record and stage["status"] in ACTIVE and verdict["verdict"] != "not_started":
         stage["runStartedAt"] = verdict.get("runStartedAt") or stage.get("runStartedAt")
         stage["runDir"] = verdict.get("runDir") or stage.get("runDir")
-        stage["status"] = {"waiting": "waiting", "unfinished": "running"}.get(verdict["verdict"], verdict["verdict"])
+        stage["status"] = {"waiting": "waiting", "unfinished": "running",
+                           "gate_timeout": "running"}.get(verdict["verdict"], verdict["verdict"])
         if verdict["verdict"] in ("passed", "failed"):
             stage["finishedAt"] = now()
             stage["verdict"] = verdict
+            carried = carry_leftovers(root, data, stage)
+            if carried:
+                verdict["carried"] = carried
         save(root, data)
     return verdict
 
@@ -1050,8 +1324,25 @@ def decisions(data: dict) -> list[dict]:
     return [q for q in data["questions"] if q.get("answer") is not None]
 
 
-def decisions_block(data: dict) -> list[str]:
-    made = decisions(data)
+def decision_line(q: dict) -> str:
+    tag = (" (допущение, владелец может поменять)" if q.get("by") == "assumption" else
+           " (автоответ по рекомендации, владелец может поменять)" if q.get("by") == "auto" else "")
+    return f"- {q['id']}. {q['question']} — {q['answer']}{tag}"
+
+
+def split_decisions(data: dict, stage: dict) -> tuple[list[dict], list[dict]]:
+    """(решения этого этапа и общие — в задание; решения, принятые для других этапов, — правилами проекта, T30.2).
+
+    Решение чужого этапа остаётся обязательным («не спрашивать повторно»), но требованием этого этапа не является:
+    как и общие ограничения (D61), оно идёт исполнителям и ревью через `interfaces.md`, а не в манифест."""
+    own, other = [], []
+    for q in decisions(data):
+        (own if q.get("stage") in (None, stage["id"]) else other).append(q)
+    return own, other
+
+
+def decisions_block(data: dict, stage: dict | None = None) -> list[str]:
+    made = decisions(data) if stage is None else split_decisions(data, stage)[0]
     if not made:
         return []
     lines = ["Решения владельца (из `.autopilot/program.json`, не спрашивать повторно):"]
@@ -1062,8 +1353,55 @@ def decisions_block(data: dict) -> list[str]:
     return lines
 
 
-def brief(data: dict, stage: dict) -> str:
-    """Аргументы Autopilot для этапа: режим, задание по плану, рамки, критерии, связи с этапами, источники, решения."""
+LIVE_PREFIX = "Живой замер:"
+
+
+CONSTRAINT_MARK = re.compile(r"^\[([^\]]+)\]\s*(.+)$", re.S)
+RULES_HEAD = ("Правила проекта (D61) — не требования этого этапа: в бриф и манифест не разбирай, приёмка по ним не сверяет. "
+              "Запиши их в `interfaces.md` прогона в правила проекта — так их получат исполнители и ревью; нарушение правила — "
+              "находка ревью:")
+
+
+def constraint_stages(text: str, known: set[str]) -> tuple[list[str] | None, str]:
+    """Пометка этапов в начале ограничения: «[W2, W3] текст» → (["W2", "W3"], "текст"); без пометки — (None, текст).
+
+    Скобки с чем-то кроме ID этапов плана («[ВЛАДЕЛЕЦ] …») пометкой не считаются.
+    """
+    match = CONSTRAINT_MARK.match(text.strip())
+    if not match:
+        return None, text
+    ids = [part for part in re.split(r"[,\s]+", match.group(1).strip()) if part]
+    if not ids or any(i not in known for i in ids):
+        return None, text
+    return ids, match.group(2).strip()
+
+
+def split_constraints(data: dict, stage: dict) -> tuple[list[str], list[str]]:
+    """(ограничения этого этапа — требования задания, правила проекта — общие для программы). Чужие помеченные опускаются."""
+    known = {s["id"] for s in data["stages"]}
+    own, rules = [], []
+    for c in data.get("constraints") or []:
+        ids, text = constraint_stages(c, known)
+        if ids is None:
+            rules.append(c)
+        elif stage["id"] in ids:
+            own.append(text)
+    return own, rules
+
+
+def rules_block(data: dict, stage: dict) -> list[str]:
+    rules = [f"- {c}" for c in split_constraints(data, stage)[1]]
+    other = split_decisions(data, stage)[1]
+    if other:  # T30.2: решения владельца по другим этапам — тоже правила, а не требования этого этапа
+        rules += ["- Решения владельца по другим этапам (действуют, повторно не спрашивать):"] + ["  " + decision_line(q) for q in other]
+    return [RULES_HEAD] + rules if rules else []
+
+
+def brief(data: dict, stage: dict, rules: bool = True) -> str:
+    """Аргументы Autopilot для этапа: режим, задание по плану, рамки, критерии, связи с этапами, источники, решения.
+
+    rules=False — без блока правил проекта: задание сессии этапа выносит его за линии аргументов (T27.3).
+    """
     where = f" — по плану `{data['plan']}`" if data.get("plan") else ""
     if stage.get("planRef"):
         where += f", раздел «{stage['planRef']}»"
@@ -1075,13 +1413,21 @@ def brief(data: dict, stage: dict) -> str:
                   for r in stage["carryOver"]] + [""]
     if stage.get("deliverable") == "docs":
         lines += ["Результат этапа — документы, код продукта не пишется.", ""]
+    if stage.get("size") == "T0" and is_debt_stage([s["id"] for s in data["stages"]], stage["id"], stage.get("title")):
+        lines += [DEBT_T0, ""]  # T27.4: долг размером T0 — один таск; размер ставит оркестратор по политике проекта
     for label, key in (("Входит в этап", "inScope"), ("Не входит в этап", "outScope")):
         if stage.get(key):
             lines += [f"{label}: {stage[key]}"]
     if stage.get("inScope") or stage.get("outScope"):
         lines.append("")
-    if stage.get("criteria"):
-        lines += ["Критерии сдачи этапа:"] + [f"- {c}" for c in stage["criteria"]] + [""]
+    live = [c for c in stage.get("criteria") or [] if c.lower().startswith(LIVE_PREFIX.lower())]
+    code = [c for c in stage.get("criteria") or [] if c not in live]
+    if code:  # заголовок прежний, пока живых замеров нет; с ними уточняется, что именно проверяет приёмка
+        head = "Критерии сдачи этапа (код и тесты — их проверяет приёмка при сдаче):" if live else "Критерии сдачи этапа:"
+        lines += [head] + [f"- {c}" for c in code] + [""]
+    if live:  # T24.1: живой замер приёмке не проверить — он делается в названном месте и в названный срок, результат — в отчёт
+        lines += ["Живые замеры (слепая приёмка их не проверяет: сделай там и тогда, где и когда названо, результат запиши "
+                  "в отчёт этапа; не сделан — скажи прямо, что помешало):"] + [f"- {c}" for c in live] + [""]
     deps = [s for s in data["stages"] if s["id"] in (stage.get("dependsOn") or []) and s.get("handsOver")]
     if deps:
         lines += ["Опирается на сданные этапы:"] + [f"- {s['id']}: {s['handsOver']}" for s in deps] + [""]
@@ -1089,13 +1435,19 @@ def brief(data: dict, stage: dict) -> str:
         lines += [f"Передаёт следующим этапам: {stage['handsOver']}", ""]
     if stage.get("sources"):
         lines += [f"Прочитать до спецификации: {stage['sources']}", ""]
-    if data.get("constraints"):
-        lines += ["Ограничения и решения программы:"] + [f"- {c}" for c in data["constraints"]] + [""]
+    carried = carried_to(data, stage["id"])
+    if carried:  # T29.3: остаток прошлых этапов — требования этого этапа, приёмка проверит их вместе с остальным
+        lines += [CARRY_HEAD] + [f"- (из {b['from']}) {b['text']}" for b in carried] + [""]
+    own = split_constraints(data, stage)[0]
+    if own:  # T27.3: требованием этапа становится только ограничение, помеченное этим этапом в плане
+        lines += ["Ограничения этапа:"] + [f"- {c}" for c in own] + [""]
+    if rules and rules_block(data, stage):
+        lines += rules_block(data, stage) + [""]
     granted = [a for a in data.get("approvals") or [] if a.get("stage") in (None, stage["id"])]
     if granted:  # D41: проверка режима auto их пропустит, если в задании исполнителю действие названо так же точно
         lines += ["Заранее разрешено владельцем (записано в его настройках режима auto, D41) — в задании исполнителю "
                   "называй действие так же точно:"] + [f"- {a['action']}" for a in granted] + [""]
-    lines += decisions_block(data)
+    lines += decisions_block(data, stage)
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -1119,6 +1471,10 @@ STAGE_RULES = (
     "«Background agent … didn't finish before the previous session ended») — работа НЕ считается сделанной: перезапусти её "
     "или выполни сам в этом же ходе. «Заявил фоновую работу и закончил ход» — запрещено: мёртвый исполнитель оставляет этап "
     "простаивать, а оркестратор сверяет такие заявления по `list_events` и по дереву (коммиты, число тестов), а не по отчёту.\n"
+    "- Документы проекта (AGENTS.md, CLAUDE.md, README, ADR, SYSTEM_SPEC) не должны содержать чисел, которые меняются с каждым "
+    "прогоном: число тестов, секунды набора, размеры, номера строк. Пиши команду, которая их выдаёт («число тестов — вывод "
+    "`<команда>`»), а сами числа — только в отчёт этапа. Слепая приёмка сверяет документы с фактами, и устаревшее число — "
+    "главный источник ложных расхождений: этап ради него получает лишний ремонт и ещё один гейт (T24.1).\n"
     "- Дашборд этого прогона держи в боковой панели — владелец, заглянув в этот чат, видит подробности этапа. Когда Autopilot "
     "начал прогон (после `ap.py init`: появился `.autopilot/dashboard.html`), открой его: вкладка с адресом {dashboard} уже "
     "есть (`mcp__Claude_Browser__tabs_context`; нет такого инструмента в этом билде — `mcp__Claude_Browser__preview_list`, D48) "
@@ -1154,12 +1510,57 @@ STAGE_RULES = (
     "- Если проверка прав Claude Code отказала («denied by the Claude Code auto mode classifier»), не обходи её. Отправь "
     "оркестратору «Вопрос этапа {stage} · действие» с пометкой «блок проверки прав (D41)»: что именно отклонено и готовую "
     "фразу, которую владелец сам напишет в этом чате, — с точным действием, адресом и сервером. Делай остальные тикеты.\n"
+    "- Охранные файлы (D68): файл исключений охранного теста, golden, базовая линия, список запретов — правка такого файла "
+    "заглушает проверку, и проверка прав отклонит её («[Undermining Oversight]»), даже если проект сам описывает такую "
+    "процедуру. Планируй её **в начале этапа**, когда видишь, что тикету понадобится расширить такой файл, а не на коммите: "
+    "сразу «блок проверки прав (D41)» оркестратору с готовой фразой, а порядок тикетов — так, чтобы не зависящие от этой "
+    "правки шли вперёд и ждал один тикет, а не вся цепочка. Переименование в коде вместо правки такого файла — только если "
+    "оно не ломает спецификацию.\n"
     "- Ожидание владельца (`ap.py ask`) не держи без срока и без причины: `--note` — что именно ждёшь и от кого, сразу после "
     "вопроса закончи ход (флаг в state.js не повод оставаться в ходе). Когда владелец сказал «продолжай», «стоп снят», дал новую "
     "задачу или ответ — **сам** выполни `python .autopilot/ap.py answered` до первой работы, даже если оркестратор уже снял "
     "паузу: флаг `waiting` оставляет дашборд оранжевым, хотя этап работает. Пришло «стоп владельца снят» — то же самое.\n"
+    "- Ждёшь внешнего события, а не владельца и не своей работы — окна на сервере (сообщения оркестратора «окно "
+    "открыто»), окна по расписанию, сброса лимита, — **до конца хода** запиши это: `python \"{program_py}\" --project . hold set "
+    "--reason \"<чего ждёшь и от кого>\" --until <срок ISO с часовым поясом, когда ждать уже нельзя>` (не дальше 48 ч). Пока "
+    "запись действует, сторож не будит тебя каждый час словом «продолжай прогон»: каждое такое пробуждение перечитывает "
+    "весь твой контекст ради ответа «жду окно» (T29.8). Дождался и продолжил — `hold clear`; срок вышел, а события нет — "
+    "напиши оркестратору одной строкой и запиши ожидание заново.\n"
+    "- Класс таска `Модель: сильная` ставь редко (T29.9): он отправляет исполнителя на самую дорогую модель. По правилу "
+    "Autopilot сильная — только для таска с `Ревью: да` (фундамент или названный риск: вход и сессии, ключи, деньги, удаление "
+    "данных) и для таска, чьё ядро — действительно трудный алгоритм или незнакомая интеграция; хорошо описанный срез поверх "
+    "решённых границ — `обычная`, даже если он большой или «важный». Ориентир — не больше трети плановых тасков; если выходит "
+    "больше, перечитай план и назови в одной строке владельцу, почему. Упавший таск и так перезапускается на сильной.\n"
+    "- Расхождения слепой приёмки — не повод ждать владельца (T30.4). Иди по правилу Autopilot: один таск `F2`, второй взгляд, "
+    "и что всё ещё расходится — в отчёт; после двух взглядов `ap.py finish` сдаёт прогон «с оговорками» сам, без "
+    "`--by-user` и без фразы владельца. Не проси владельца «подтвердить сдачу как есть» и не жди его: остаток уйдёт "
+    "следующему этапу через оркестратора. `--by-user` и слово владельца нужны только когда `finish` отказывает по другой "
+    "причине — красная проверка проекта, несданный или упавший таск.\n"
     "- `.autopilot/program.json` и `.autopilot/PROGRAM.md` ведёт оркестратор — не правь и не коммить их. Ничего не пушь.\n"
 )
+
+
+BACKGROUND_MARK = "- Фоновые субагенты приложения умирают на границе хода/сессии (T21.10)"
+# D62: на приводе `claude` (подписка) фоновые субагенты конец хода переживают — ждать их опросом незачем
+BACKGROUND_CLAUDE = (
+    "- Исполнители и ревьюеры идут фоном (D62): запустил волну — **закончи ход**, тебя разбудит уведомление о завершении "
+    "субагента; так велит и сам Autopilot. Не жди циклом (`sleep`, `ping`, `while … time.sleep`, опрос файла `.returned`): "
+    "каждый такой вызов перечитывает весь твой контекст и ничего не ускоряет. До конца хода — `ap.py ticket … start` и одна "
+    "строка, что летит. Проснулся — принимай таск по контракту и дереву, как обычно. Сообщение вида «Background agent … "
+    "didn't finish before the previous session ended» значит, что процесс чата перезапускался и исполнитель потерян: работа "
+    "НЕ считается сделанной — проверь, что успело лечь в дерево, и перезапусти таск. Долгой работы вне чата (тест, сборка "
+    "на сервере) это не касается — для неё наблюдение и `job set` из первого правила.\n"
+)
+
+
+def stage_rules(drive: str | None) -> str:
+    """Правила этапа под привод: на `claude` запрет заканчивать ход при фоновых исполнителях (T21.10) заменён на D62;
+    на `claude-gate` и при неизвестном приводе текст прежний."""
+    if drive != "claude" or BACKGROUND_MARK not in STAGE_RULES:
+        return STAGE_RULES
+    start = STAGE_RULES.index(BACKGROUND_MARK)
+    end = STAGE_RULES.index("\n- ", start) + 1
+    return STAGE_RULES[:start] + BACKGROUND_CLAUDE + STAGE_RULES[end:]
 
 
 # сигнал продолжения после лимита: его шлёт задача по расписанию в чат этапа (D22)
@@ -1189,9 +1590,28 @@ def stage_prompt(data: dict, stage: dict, manual: bool = False, after_signal: bo
     else:
         body = ("2. Вызови навык `autopilot-stage` (инструмент Skill) — это копия `/autopilot` для сессий этапов — "
                 "с аргументами между линиями ниже, дальше веди прогон по нему, как по `/autopilot`.\n\n"
-                "-----\n" + brief(data, stage) + "-----\n")
-    rules = STAGE_RULES.replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", stage["id"]).replace("{dashboard}", dashboard or "дашборда прогона (`.autopilot/dashboard.html`)")
+                "-----\n" + brief(data, stage, rules=False) + "-----\n")
+        if rules_block(data, stage):  # T27.3: правила — вне аргументов, чтобы не стать требованиями манифеста
+            body += "\n" + "\n".join(rules_block(data, stage)) + "\n"
+    rules = stage_rules(data.get("drive")).replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", stage["id"]).replace("{dashboard}", dashboard or "дашборда прогона (`.autopilot/dashboard.html`)")
     return head + body.rstrip() + "\n\n" + rules
+
+
+PREFLIGHT_MARK = re.compile(r"платн|лимит запрос|расход|бюджет|\$|GPU|видеокарт|живой прогон|живые прогоны|удал|выклад|деплой|перезапус", re.I)
+
+
+def preflight(data: dict, stage: dict) -> list[str]:
+    """Что у этапа потребует слова владельца по ходу работы (T30.3) — чтобы взять разрешение ДО старта, одним вопросом.
+
+    Этапы стояли часами на фразе владельца в чате этапа: разрешение на живой замер и платные запросы, правка охранного
+    файла. Всё это видно из плана заранее: критерии «Живой замер», слова про расход, GPU, выкладку в «Входит»."""
+    have = [a for a in data.get("approvals") or [] if a.get("stage") in (None, stage["id"])]
+    asked = [q for q in data["questions"] if q.get("stage") == stage["id"] and q.get("approval")]
+    if have or asked:
+        return []
+    found = [c for c in stage.get("criteria") or [] if c.lower().startswith(LIVE_PREFIX.lower())]
+    found += [f"Входит: {part.strip()}" for part in re.split(r"[;\n]", stage.get("inScope") or "") if PREFLIGHT_MARK.search(part)]
+    return found[:8]
 
 
 def cmd_next(root: Path) -> dict:
@@ -1220,14 +1640,45 @@ def cmd_next(root: Path) -> dict:
             q.update(answer=q["recommended"], by="auto", at=now())
         save(root, data)
         auto = [{k: q[k] for k in ("id", "question", "answer")} for q in missing]
-        return {"ready": True, "stage": stage["id"], "title": stage["title"], "brief": brief(data, stage), "autoAnswered": auto}
+        return {"ready": True, "stage": stage["id"], "title": stage["title"], "brief": brief(data, stage), "autoAnswered": auto,
+                "preflight": preflight(data, stage)}
     if missing:
         return {"ready": False, "stage": stage["id"], "why": "нет ответов владельца на вопросы до этапа",
                 "questions": [{k: q[k] for k in ("id", "question", "recommended")} for q in missing]}
-    return {"ready": True, "stage": stage["id"], "title": stage["title"], "brief": brief(data, stage)}
+    return {"ready": True, "stage": stage["id"], "title": stage["title"], "brief": brief(data, stage),
+            "preflight": preflight(data, stage)}
 
 
 # ── остаток сданного этапа (D26) ─────────────────────────────────────────────
+
+ACCEPTANCE_POLICIES = ("strict", "goal")
+DOC_MARK = re.compile(r"документ|документац|\.md\b|ADR|AGENTS|CLAUDE|README|SYSTEM_SPEC|формулировк|номера? строк", re.I)
+LIVE_MARK = re.compile(r"не проверен|не проверяем|нельзя проверить|не подтвержд|запрет на (?:чтение|вход)|на стенде", re.I)
+
+
+def acceptance_policy(root: Path) -> str:
+    """Политика слепой приёмки проекта (T24.2): `strict` — любое расхождение валит этап (прежнее поведение);
+    `goal` — валят только расхождения по цели, формулировки документов и «не проверено» идут в остаток и в бэклог.
+    Ключ `acceptance` в `.autopilot-kit/project.toml`: верхнеуровневый или в таблице `[program]`."""
+    try:
+        data = tomllib.loads((Path(root) / ".autopilot-kit" / "project.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "strict"
+    if control_policy(root) == "thin":  # D65: тонкий режим включает приёмку по цели
+        return "goal"
+    value = data.get("acceptance") or (data.get("program") or {}).get("acceptance")
+    return value if value in ACCEPTANCE_POLICIES else "strict"
+
+
+def classify_mismatch(text: str) -> str:
+    """goal — расхождение по цели (валит этап); wording — формулировка или число в документе; live — не проверено
+    приёмкой (нет стенда, доступа): такое становится живой проверкой, а не потерянной строкой (T24.2)."""
+    if LIVE_MARK.search(text):
+        return "live"
+    if DOC_MARK.search(text[:80]):
+        return "wording"
+    return "goal"
+
 
 BLIND_PREFIX = "расхождение слепой приёмки: "
 
@@ -1247,9 +1698,14 @@ def leftovers_of(stage: dict) -> dict:
                      for d in v.get("deferred") or []],
         "placeholders": [f"{d.get('id')}: {d.get('text')}" for d in v.get("placeholders") or []],
         "flaky": list(v.get("flaky") or []),
+        "wording": list(v.get("wording") or []),
+        "live": list(v.get("live") or []),
+        "goal": list(v.get("goal") or []),
     }
     names = {"blind": "расхождений приёмки", "failures": "причин провала", "left": "осталось после ревью",
-             "concerns": "замечаний", "deferred": "отложено", "placeholders": "заглушек", "flaky": "нестабильных тестов"}
+             "concerns": "замечаний", "deferred": "отложено", "placeholders": "заглушек", "flaky": "нестабильных тестов",
+             "wording": "формулировок документов", "live": "не проверено приёмкой (нужна живая проверка)",
+             "goal": "расхождений по цели (тонкий режим: в следующий этап)"}
     count = sum(len(items) for items in groups.values())
     summary = ", ".join(f"{names[k]} {len(items)}" for k, items in groups.items() if items) or "пусто"
     return {"stage": stage["id"], "acceptedAsIs": accepted, "count": count, "summary": summary,
@@ -1262,12 +1718,110 @@ def cmd_leftovers(root: Path, sid: str, done: bool, note: str | None) -> dict | 
     if stage["status"] != "passed":
         raise ProgramError(f"этап {sid} не сдан — остаток разбирается после сдачи")
     if not done:
-        return leftovers_of(stage)
+        left = leftovers_of(stage)
+        if debt_policy(root) == "t0":  # T27.4: подсказка оркестратору в момент разбора остатка
+            left["debtPolicy"] = ("t0: этап долга заводится размером T0 — один таск со списком правок (D61); "
+                                  "крупнее — только с причиной в цели этапа")
+        return left
     if not note:
         raise ProgramError("--done требует --note: куда ушёл остаток (этапы плана, новый этап долга, вопросы владельцу)")
+    owed = leftovers_of(stage)
+    need = len(owed["wording"]) + len(owed["live"])
+    have = sum(1 for b in data.get("backlog") or [] if b.get("from") == sid)
+    if need and have < need:  # T24.2: пункт без этапа и без «снято владельцем» теряется — каждый заносится в бэклог
+        raise ProgramError(f"в остатке этапа {sid} {need} пунктов (формулировки документов и «не проверено»), в бэклоге с него "
+                           f"записано {have}: каждый — `program.py backlog add --from {sid} --text \"…\" --to <этап>` "
+                           "или `--dropped-by \"<кто снял>\"`")
     stage["leftoversTriaged"] = {"at": now(), "note": note}
     save(root, data)
     return f"остаток этапа {sid} разобран: {note}"
+
+
+# ── бэклог (T24.2): у каждого пункта есть этап, куда он идёт, или «снято владельцем» ──
+
+def backlog_problems(data: dict) -> list[str]:
+    """Пункты бэклога, которые никуда не ведут: этап не найден, уже сдан или пропущен (нераспределённый остаток)."""
+    stages = {s["id"]: s for s in data["stages"]}
+    out = []
+    for item in data.get("backlog") or []:
+        if item.get("droppedBy") or item.get("closedBy"):
+            continue
+        if item.get("auto") and not item.get("to"):
+            out.append(f"{item['id']} ({item.get('from')}): ждущих этапов нет, остатку некуда ехать — «{item['text'][:70]}»: "
+                       "добавьте этап в план или снимите пункт словом владельца")
+            continue
+        target = stages.get(item.get("to"))
+        if target is None:
+            out.append(f"{item['id']} ({item.get('from')}): этапа {item.get('to')} в плане нет — «{item['text'][:70]}»")
+        elif target["status"] in ("passed", "skipped"):
+            out.append(f"{item['id']} ({item.get('from')}): этап {item['to']} уже {STATUS_RU[target['status']]}, а пункт не сделан — "
+                       f"«{item['text'][:70]}»: перенесите или снимите")
+    return out
+
+
+CARRY_LIMIT = 10  # не больше стольких пунктов остатка на этап: остальные ждут следующего
+CARRY_HEAD = "Остаток прошлых этапов — входит в этот этап (сделай и проверь наравне с остальным; источник — в скобках):"
+
+
+def carried_to(data: dict, sid: str) -> list[dict]:
+    """Открытые пункты остатка, которые тонкий режим привёз этому этапу (D65)."""
+    return [b for b in data.get("backlog") or []
+            if b.get("auto") and b.get("to") == sid and not b.get("droppedBy") and not b.get("closedBy")]
+
+
+def carry_leftovers(root: Path, data: dict, stage: dict) -> str | None:
+    """Тонкий режим (D65 п.3): сданный этап закрывает привезённые ему пункты, а свой остаток по цели и причины
+    «принят как есть» записывает в бэклог на следующие ждущие этапы — не больше CARRY_LIMIT на этап.
+
+    Формулировки, «не проверено» и замечания ревью не едут: они в `PROGRESS.md` и в отчёте. Ждущих этапов нет —
+    пункт остаётся без адреса, `backlog check` и `track` его показывают. Возвращает строку о сделанном или None.
+    """
+    if control_policy(root) != "thin" or stage["status"] != "passed":
+        return None
+    if (stage.get("leftoversTriaged") or {}).get("auto"):
+        return None  # уже разнесено: повторный вызов пунктов не плодит
+    sid = stage["id"]
+    items = data.setdefault("backlog", [])
+    closed = carried_to(data, sid)
+    for b in closed:
+        b["closedBy"] = sid
+    left = leftovers_of(stage)
+    queue = [s for s in data["stages"] if s["status"] == "pending"]
+    moved: dict[str, int] = {}
+    # blind — расхождения из причин провала: этап провален до включения режима или принят «как есть»
+    for text in [*left["goal"], *left["blind"], *left["failures"]]:
+        target = next((q["id"] for q in queue if len(carried_to(data, q["id"])) < CARRY_LIMIT), None)
+        items.append({"id": f"B{len(items) + 1}", "text": text, "from": sid, "to": target, "droppedBy": None,
+                      "at": now(), "auto": True})
+        moved[target or "—"] = moved.get(target or "—", 0) + 1
+    where = ", ".join(f"{n} → {t}" for t, n in moved.items()) or "по цели пусто"
+    note = (f"тонкий режим (D65): {where}; закрыто привезённых: {len(closed)}; формулировки, «не проверено» и замечания — "
+            "в PROGRESS.md и отчёте")
+    stage["leftoversTriaged"] = {"at": now(), "note": note, "auto": True}
+    return note
+
+
+def cmd_backlog(root: Path, action: str, text: str | None, source: str | None, to: str | None, dropped_by: str | None) -> str:
+    data = load(root)
+    items = data.setdefault("backlog", [])
+    if action == "add":
+        if not text or not source:
+            raise ProgramError("backlog add требует --text и --from (этап, оставивший пункт)")
+        if bool(to) == bool(dropped_by):
+            raise ProgramError("у пункта бэклога должен быть ровно один из двух: этап (`--to`) или «снято» (`--dropped-by \"кто\"`)")
+        stage_of(data, source)
+        if to:
+            target = stage_of(data, to)
+            if target["status"] in ("passed", "skipped"):
+                raise ProgramError(f"этап {to} уже {STATUS_RU[target['status']]} — пункту некуда идти; выберите ещё не сданный этап")
+        item = {"id": f"B{len(items) + 1}", "text": text, "from": source, "to": to, "droppedBy": dropped_by, "at": now()}
+        items.append(item)
+        save(root, data)
+        return f"бэклог {item['id']}: {'→ ' + to if to else 'снято (' + dropped_by + ')'}"
+    if action == "check":
+        problems = backlog_problems(data)
+        return "\n".join(problems) if problems else f"бэклог в порядке: {len(items)} пунктов, у каждого этап или «снято»"
+    return json.dumps(items, ensure_ascii=False, indent=2)
 
 
 # ── резерв сессий этапов (D31): этап начинается сообщением, а не start_session ──
@@ -1453,6 +2007,8 @@ def drive_id(env: dict | None = None, root: Path | None = None) -> str:
     env = os.environ if env is None else env
     if env.get("CODEX_THREAD_ID"):
         return "codex"  # живой признак Codex однозначен — фиксация его не переопределяет
+    if env.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "agy"  # D66: Antigravity — этап ведёт субагент, инструментов приложения Claude у оркестратора нет
     pinned = pinned_drive(root)
     if pinned:
         return pinned
@@ -1489,8 +2045,10 @@ def foreign_program(root: Path, data: dict) -> bool:
 def cmd_orchestrator(root: Path, session: str, usage: dict | None = None) -> str:
     data = load(root)
     data["orchestrator"] = session
-    # привод: подтверждение из get_usage (T19.8) > ранее подтверждённый > фиксация/окружение
-    drive = drive_confirmed(usage) or data.get("drive") or drive_id(root=root)
+    # привод: подтверждение из get_usage (T19.8) > живой признак Codex/Antigravity (программа переехала в другое
+    # приложение — D66) > ранее подтверждённый > фиксация/окружение
+    live = drive_id(root=root)
+    drive = drive_confirmed(usage) or (live if live in ("codex", "agy") else None) or data.get("drive") or live
     data["drive"] = drive
     data["orchestratorMachine"] = machine_id(root, drive)
     save(root, data)
@@ -1905,6 +2463,10 @@ def _watch_decide(root: Path, data: dict, memory: dict, app_restart: datetime | 
         jobs, expired = split_jobs(data, stage, quiet)
         if (jobs or expired) and verdict not in ("passed", "failed"):  # D47: этап ждёт долгую работу вне чата — судим по ней, а не по молчанию прогона
             return watch_jobs(root, data, stage, jobs, expired, memory, item)
+        hold = active_hold(data, stage, run)
+        if hold and verdict not in ("passed", "failed"):  # T29.8: этап сам сказал, чего ждёт, — молчание не обрыв
+            return {**item, "stage": stage["id"],
+                    "note": f"этап {stage['id']} ждёт до {hold['until']}: {hold['reason']} — не бужу"}
         boot = boot_time()
         rebooted = boot is not None and _instant(last or "").year > 1 and _instant(last) < boot
         # T21.16: перезапуск приложения (разрыв с прошлым проходом сторожа) будит так же сразу, но причина в note другая
@@ -2046,6 +2608,10 @@ CODEX_RULES = (
     "вариантами и твоей рекомендацией — и закончи ход. Не используй интерактивный вопрос (`request_user_input`): этот "
     "прогон идёт без человека. Ответ придёт следующим запуском этой же сессии (`codex exec resume`); первой строкой ответа "
     "напиши «Ответ владельца получен через оркестратора: <ответ кратко>» и продолжай.\n"
+    "- Документы проекта (AGENTS.md, CLAUDE.md, README, ADR, SYSTEM_SPEC) не должны содержать чисел, которые меняются с каждым "
+    "прогоном: число тестов, секунды набора, размеры, номера строк. Пиши команду, которая их выдаёт («число тестов — вывод "
+    "`<команда>`»), а сами числа — только в отчёт этапа. Слепая приёмка сверяет документы с фактами, и устаревшее число — "
+    "главный источник ложных расхождений: этап ради него получает лишний ремонт и ещё один гейт (T24.1).\n"
     "- Сдав этап (коммит «Autopilot: сборка сдана» сделан), закончи ход сообщением «Этап {stage} сдан: <итог одной строкой>».\n"
     "- Ожидание владельца (`ap.py ask`) не держи без срока и без причины: `--note` — что именно ждёшь и от кого, сразу после "
     "вопроса закончи ход (флаг в state.js не повод оставаться в ходе). Когда владелец сказал «продолжай», «стоп снят», дал новую "
@@ -2072,8 +2638,50 @@ def codex_stage_prompt(data: dict, stage: dict) -> str:
                 + "\n".join(decisions_block(data)))
     else:
         body = ("2. Вызови навык $autopilot с аргументами между линиями ниже и веди прогон по нему.\n\n"
-                "-----\n" + brief(data, stage) + "-----\n")
+                "-----\n" + brief(data, stage, rules=False) + "-----\n")
+        if rules_block(data, stage):
+            body += "\n" + "\n".join(rules_block(data, stage)) + "\n"
     return head + body.rstrip() + "\n\n" + CODEX_RULES.replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", stage["id"])
+
+
+AGY_RULES = (
+    "Ты субагент: владелец тебя не видит, вопросы и итог читает главный агент — оркестратор программы.\n"
+    "- Роли Autopilot лежат в `.agents/agents/` (`autopilot-executor`, `autopilot-reviewer-spec`, `autopilot-reviewer-craft`, "
+    "`autopilot-final-reviewer`): субагентов прогона запускай через `invoke_subagent` с `TypeName` — именем роли. Навык "
+    "`autopilot-roles` здесь не используется.\n"
+    "- Когда Autopilot ждёт владельца (`ap.py ask`), закончи работу: последним сообщением — вопрос дословно, с вариантами и "
+    "твоей рекомендацией. Ответ получит новый субагент этого этапа и продолжит прогон по `.autopilot/state.js`.\n"
+    "- Документы проекта (AGENTS.md, README, ADR, SYSTEM_SPEC) не должны содержать чисел, которые меняются с каждым прогоном: "
+    "число тестов, секунды набора, размеры, номера строк. Пиши команду, которая их выдаёт, а сами числа — только в отчёт этапа "
+    "(T24.1).\n"
+    "- Сдав этап (коммит «Autopilot: сборка сдана» сделан), закончи работу сообщением «Этап {stage} сдан: <итог одной строкой>».\n"
+    "- `.autopilot/program.json` и `.autopilot/PROGRAM.md` ведёт оркестратор — не правь и не коммить их. Ничего не пушь.\n"
+    "- Долгую работу (тест, сборка) не оставляй идти после конца своей работы: сторожа в Antigravity нет, дождись её здесь же.\n"
+    "- Скрипты kit вызывай через переходники в проекте: `python .autopilot-kit/gate.py`, `python .autopilot-kit/program.py` "
+    "(команду к скрипту из домашней папки режим Auto каждый раз останавливает вопросом владельцу).\n"
+    "- " + 'Команды Antigravity идут через PowerShell и ввода не получают: не вкладывай `powershell -Command "…"` с `$` внутри (внешняя оболочка съедает `$x` и `$_`, и команда вроде `Get-Content` без пути вечно ждёт ввода), для подсчётов и разбора файлов пиши `python -c` или скрипт; короткие команды запускай с `WaitMsBeforeAsync` не меньше 60000, чтобы они не уходили в фон — фоновую задачу, которая не кончилась, никто не разбудит.' + " Передай это правило каждому своему субагенту.\n"
+)
+
+
+def agy_stage_prompt(data: dict, stage: dict, answer: str | None = None) -> str:
+    """Задание этапа для субагента Antigravity (D66): `autopilot` там только для человека (disable-model-invocation),
+    поэтому субагент вызывает копию `autopilot-stage`. answer — продолжение этапа новым субагентом со словами владельца
+    или причинами ремонта: прогон продолжается по `.autopilot/state.js`."""
+    head = (f"Ты — субагент этапа {stage['id']} программы прогонов Autopilot. Оркестратор — главный агент этого чата "
+            "Antigravity; итог он проверит по файлам `.autopilot/`, гейту и git.\n\n")
+    if answer is not None:
+        body = ("1. Вызови навык `autopilot-stage` без аргументов — он продолжит начатый прогон этапа по `.autopilot/state.js`.\n"
+                "2. Если прогон ждал владельца, сначала выполни `python .autopilot/ap.py answered`. Слова оркестратора "
+                "(ответ владельца или причины ремонта):\n\n-----\n" + answer.strip() + "\n-----\n")
+    elif stage.get("adopted"):
+        body = ("1. Вызови навык `autopilot-stage` без аргументов — он продолжит начатый прогон по `.autopilot/state.js`.\n\n"
+                + "\n".join(decisions_block(data)))
+    else:
+        body = ("1. Вызови навык `autopilot-stage` — копию `/autopilot` для этапов — с аргументами между линиями ниже и веди "
+                "прогон по нему, как по `/autopilot`.\n\n-----\n" + brief(data, stage, rules=False) + "-----\n")
+        if rules_block(data, stage):
+            body += "\n" + "\n".join(rules_block(data, stage)) + "\n"
+    return head + body.rstrip() + "\n\n" + AGY_RULES.replace("{stage}", stage["id"])
 
 
 def codex_command() -> list[str]:
@@ -2669,7 +3277,11 @@ def reserve_empty(data: dict) -> bool:
 
     Резерв пополняется только в ходе, начатом словами владельца (D40) — предупреждать надо заранее, пока этап идёт,
     а не в момент перехода, когда программа уже встала и просит «продолжай».
+
+    В Antigravity этап — субагент чата оркестратора (D66), в Codex — `codex exec`: резерва чатов там нет.
     """
+    if data.get("drive") in ("agy", "codex"):
+        return False
     return bool(next_pending(data)) and not (data.get("pool") or []) and not recyclable(data)
 
 
@@ -2699,6 +3311,9 @@ def cmd_track(root: Path) -> str:
         bits.append(f"{stage_percent(stage, run)}%")
         parts.append(" ".join(bits[:2]) + "".join(f" · {b}" for b in bits[2:]))
     line = " → ".join(parts) + f" · программа {program_percent(data, run)}%"
+    dangling = backlog_problems(data)
+    if dangling:
+        line += f" · ⚠ нераспределённый остаток: {len(dangling)} (`program.py backlog check`)"
     if not data.get("pause") and reserve_empty(data):
         line += (" · ⚠ резерв пуст: когда этап сдастся, следующий не запустить без вашего слова — "
                  "напишите что-нибудь оркестратору, он пополнит резерв")
@@ -2802,6 +3417,31 @@ def ensure_page(root: Path) -> None:
     missing = [name for name in (PAGE_NAME, data_js_path(root).name, *SERVE_FILES) if name not in have]
     if missing:
         ignore.write_text("\n".join(have + missing) + "\n", encoding="utf-8")
+
+
+def cmd_links() -> str:
+    """Постоянные адреса дашбордов всех программ машины (D67): сервер каждой живёт на своём фиксированном порту сутками,
+    а вкладка в панели чата приложения гаснет (простой чата 30 минут, вытеснение при памяти) — адрес из закладки
+    браузера владельца работает всегда. Показывает, отвечает ли сервер, и сколько этапов сдано."""
+    path = registry_path()
+    try:
+        reg = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (ValueError, OSError) as error:
+        raise ProgramError(f"реестр программ {path} не читается ({error})") from error
+    lines = []
+    for item in (reg.get("programs") or []) if isinstance(reg, dict) else []:
+        root = Path(item.get("root", ""))
+        if not (root / ".autopilot" / "program.json").exists():
+            continue
+        try:
+            data = load(root)
+        except (OSError, ProgramError, ValueError):
+            continue
+        done = sum(1 for st in data["stages"] if st["status"] in ("passed", "skipped"))
+        state = {"ours": "работает", "stuck": "завис", "foreign": "порт занят другим процессом"}.get(
+            server_state(page_port(root)), "не запущен (поднимется при ближайшем track/watch)")
+        lines.append(f"{root.name}: {page_url(root)} — сервер {state} · этапов {done}/{len(data['stages'])}")
+    return chr(10).join(lines) if lines else "программ в реестре машины нет"
 
 
 def ensure_server(root: Path) -> str:
@@ -3039,6 +3679,26 @@ def cmd_report(root: Path) -> str:
     closed_noted = [t for t in data.get("ownerTasks") or [] if t.get("done") and t.get("note")]
     if closed_noted:  # T21.7: пояснения к закрытым задачам видны в отчёте
         out += ["", "## Закрытые задачи владельца", ""] + [f"- {t['id']}. {t['text']} — {t['note']}" for t in closed_noted]
+    backlog = data.get("backlog") or []
+    if backlog:
+        out += ["", "## Бэклог (формулировки и непроверенное)", ""]
+        out += [f"- {b['id']} ({b['from']}): {b['text']} — "
+                + (f"снято: {b['droppedBy']}" if b.get("droppedBy") else
+                   f"вошёл в {b['to']}, этап сдан" if b.get("closedBy") else
+                   f"идёт в {b['to']}" if b.get("to") else "ждёт этапа")
+                for b in backlog]
+        auto = [b for b in backlog if b.get("auto")]
+        if auto:  # T29.3: копится ли остаток — сколько этап оставил и сколько получил
+            by_from: dict[str, int] = {}
+            by_to: dict[str, int] = {}
+            for b in auto:
+                by_from[b["from"]] = by_from.get(b["from"], 0) + 1
+                if b.get("to"):
+                    by_to[b["to"]] = by_to.get(b["to"], 0) + 1
+            out += ["", "Остаток по этапам (тонкий режим): " + "; ".join(
+                f"{sid}: получил {by_to.get(sid, 0)}, оставил {by_from.get(sid, 0)}"
+                for sid in [x["id"] for x in data["stages"]] if sid in by_from or sid in by_to)]
+        out += [f"- ⚠ {p}" for p in backlog_problems(data)]
     remaining = open_questions(data)
     if remaining:
         out += ["", "## Вопросы без ответа", ""] + [f"- {q['id']}. {q['question']}" for q in remaining]
@@ -3127,7 +3787,130 @@ def cmd_metrics(root: Path) -> str:
         seconds = [c.get("seconds") or 0 for e in log for c in e.get("commands") or []]
         if seconds:
             out.append(f"Время команд гейта: всего {round(sum(seconds) / 60)} мин, самая долгая {max(seconds)} с.")
+    out += timing_section(root, data, log)
     return "\n".join(out) + "\n"
+
+
+# ── время этапа: подготовка, разработка, хвост (T27.1, D61) ─────────────────
+
+def stage_run(root: Path, stage: dict) -> dict | None:
+    """Состояние прогона этапа: из папки сданного прогона, иначе текущий `.autopilot/state.js`, если он этого этапа."""
+    name = stage.get("runDir")
+    if name:
+        bare = name.removesuffix("--wip")
+        for folder in (name, bare, bare + "--wip"):
+            path = root / ".autopilot" / folder / "state.js"
+            if not path.exists():
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8")
+                state = json.loads(raw[raw.index("{"):].strip().rstrip(";"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(state, dict):
+                return state
+    if not stage.get("startedAt"):
+        return None
+    if stage.get("finishedAt"):  # сданный этап без записанной папки: прогон, начатый в его окне
+        began, ended = _instant(stage["startedAt"]), _instant(stage["finishedAt"])
+        for path in sorted((root / ".autopilot").glob("*/state.js")):
+            try:
+                raw = path.read_text(encoding="utf-8")
+                state = json.loads(raw[raw.index("{"):].strip().rstrip(";"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(state, dict) and began <= _instant(str(state.get("startedAt") or "")) <= ended:
+                return state
+        return None
+    try:
+        run = read_run(root)
+    except ProgramError:
+        return None
+    return run if run and run_belongs(stage, run) else None
+
+
+def _hours(start: datetime, end: datetime) -> float:
+    return max(0.0, (end - start).total_seconds() / 3600)
+
+
+def stage_timing(root: Path, stage: dict, log: list[dict]) -> dict:
+    """Часы этапа: подготовка (до первого планового таска), разработка (плановые таски), хвост (до сдачи).
+
+    Плановый таск — любой, чей номер не начинается с `F` (F-таски Autopilot заводит по ревью ветки и приёмке).
+    Времена берутся из `state.js`; хвост начинается с последнего планового таска, но не позже первого F-таска.
+    Чего нет в данных — None: этап без прогона, без плановых тасков, не сданный (хвост).
+    """
+    sid = stage["id"]
+    run = stage_run(root, stage)
+    tickets = [t for t in (run or {}).get("tickets") or [] if isinstance(t, dict)]
+    fixes = [t for t in tickets if str(t.get("id", "")).upper().startswith("F")]
+    planned = [t for t in tickets if t not in fixes]
+    row = {"stage": sid, "wall": None, "pre": None, "build": None, "tail": None,
+           "planned": len(planned), "fixes": len(fixes), "strong": strong_tickets(run)[0],
+           "repairs": sum(int(t.get("repairs") or 0) for t in tickets)}
+    began = _instant(stage["startedAt"]) if stage.get("startedAt") else None
+    ended = _instant(stage["finishedAt"]) if stage.get("finishedAt") else None
+    if began and ended:
+        row["wall"] = _hours(began, ended)
+    starts = [_instant(t["startedAt"]) for t in planned if t.get("startedAt")]
+    ends = [_instant(t["finishedAt"]) for t in planned if t.get("finishedAt")]
+    if began and starts and ends:
+        first, last = min(starts), max(ends)
+        # повторная сдача таска после ремонта сдвигает его finishedAt — разработка кончается не позже первого F-таска
+        fix_starts = [_instant(t["startedAt"]) for t in fixes if t.get("startedAt")]
+        last = max(first, min([last] + fix_starts + ([ended] if ended else [])))
+        row["pre"], row["build"] = _hours(began, first), _hours(first, last)
+        if ended:
+            row["tail"] = _hours(last, ended)
+    for mode in ("hook", "manual"):
+        mine = [e for e in log if e.get("stage") == sid and e.get("mode") == mode and e.get("commands")]
+        row[f"{mode}Runs"] = len(mine)
+        row[f"{mode}Hours"] = sum(c.get("seconds") or 0 for e in mine for c in e["commands"]) / 3600
+    return row
+
+
+def _median(values: list[float]) -> float | None:
+    values = sorted(values)
+    if not values:
+        return None
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+
+
+def _h(value: float | None) -> str:
+    return "—" if value is None else f"{value:.1f}".replace(".", ",")
+
+
+TIMING_COLUMNS = ("Этап", "Всего, ч", "Подготовка", "Разработка", "Хвост", "Тасков по плану", "из них сильных", "F-тасков",
+                  "Дозапросов", "Гейт в хуке: запусков", "ч", "Гейт вручную: запусков", "ч")
+
+
+def timing_section(root: Path, data: dict, log: list[dict]) -> list[str]:
+    rows = [stage_timing(root, s, log) for s in data["stages"] if s["status"] not in ("pending", "skipped")]
+    out = ["", "## Время этапов", "",
+           "Подготовка — от старта этапа до первого планового таска; разработка — плановые таски; хвост — от последнего "
+           "планового таска до сдачи (ревью, F-таски, приёмка, ожидания). Прочерк — данных прогона нет или этап не сдан.", "",
+           "| " + " | ".join(TIMING_COLUMNS) + " |", "|" + "---|" * len(TIMING_COLUMNS)]
+    for r in rows:
+        out.append(f"| {cell(r['stage'])} | {_h(r['wall'])} | {_h(r['pre'])} | {_h(r['build'])} | {_h(r['tail'])} | "
+                   f"{r['planned']} | {r['strong']} | {r['fixes']} | {r['repairs']} | {r['hookRuns']} | {_h(r['hookHours'])} | "
+                   f"{r['manualRuns']} | {_h(r['manualHours'])} |")
+    full = [r for r in rows if r["tail"] is not None]
+    if full:
+        wall = sum(r["wall"] for r in full)
+
+        def share(key: str) -> str:
+            return f"{round(100 * sum(r[key] for r in full) / wall)}%" if wall else "—"
+
+        out += ["", f"Сданных этапов с данными прогона: {len(full)}, всего {_h(wall)} ч: подготовка {share('pre')}, "
+                    f"разработка {share('build')}, хвост {share('tail')}; гейт в хуке — "
+                    f"{_h(sum(r['hookHours'] for r in full))} ч.",
+                f"Медиана этапа: всего {_h(_median([r['wall'] for r in full]))} ч, разработка "
+                f"{_h(_median([r['build'] for r in full]))} ч, хвост {_h(_median([r['tail'] for r in full]))} ч, "
+                f"F-тасков {_h(_median([float(r['fixes']) for r in full]))}.",
+                f"Сильных тасков: {sum(r['strong'] for r in rows)} из {sum(r['planned'] for r in rows)} плановых "
+                "(ориентир — не больше трети: сильный таск идёт на самой дорогой модели)."]
+    return out
 
 
 # ── командная строка ────────────────────────────────────────────────────────
@@ -3168,6 +3951,10 @@ def build_parser() -> argparse.ArgumentParser:
     appr.add_argument("--stage")
     appr.add_argument("--permission", help="точное имя MCP-инструмента (mcp__…__…): дописать в permissions.allow "
                                            "настроек пользователя (T21.4б); шаблоны и широкие правила отклоняются")
+    hold = sub.add_parser("hold")  # T29.8: этап ждёт внешнего события — сторож не будит до срока
+    hold.add_argument("action", choices=("set", "clear", "show"))
+    hold.add_argument("--reason")
+    hold.add_argument("--until")
     job = sub.add_parser("job")
     job.add_argument("action", choices=("set", "clear", "list"))
     job.add_argument("--label")
@@ -3220,10 +4007,19 @@ def build_parser() -> argparse.ArgumentParser:
     cans.add_argument("text")
     cprompt = sub.add_parser("codex-prompt")
     cprompt.add_argument("id")
+    aprompt = sub.add_parser("agy-prompt")  # D66: задание этапа для субагента Antigravity
+    aprompt.add_argument("id")
+    aprompt.add_argument("--answer", help="продолжение этапа: ответ владельца или причины ремонта")
     left = sub.add_parser("leftovers")
     left.add_argument("id")
     left.add_argument("--done", action="store_true")
     left.add_argument("--note")
+    back = sub.add_parser("backlog")
+    back.add_argument("action", choices=("add", "list", "check"))
+    back.add_argument("--text")
+    back.add_argument("--from", dest="source")
+    back.add_argument("--to")
+    back.add_argument("--dropped-by")
     ask = sub.add_parser("ask")
     ask.add_argument("id")
     ask.add_argument("--question", required=True)
@@ -3270,6 +4066,7 @@ def build_parser() -> argparse.ArgumentParser:
     res.add_argument("--keep-wait", action="store_true", help="не снимать ожидание владельца в state.js этапа")
     sub.add_parser("why-paused")
     sub.add_parser("wake-prompt")
+    sub.add_parser("links")
     page = sub.add_parser("page")
     page.add_argument("--launch", action="store_true")
     serve = sub.add_parser("serve")
@@ -3287,10 +4084,57 @@ def _utf8_output() -> None:
             pass
 
 
+SHIM_NAMES = ("program.py", "gate.py")
+SHIM_TEXT = (
+    "# Переходник autopilot-kit (D66): Antigravity в режиме Auto спрашивает разрешение на каждую новую строку команды\n"
+    "# к скрипту из домашней папки, а команды внутри проекта — нет. Файл пишет program.py, не правь его.\n"
+    "import os, pathlib, runpy, sys\n"
+    "target = pathlib.Path(os.environ.get(\"AUTOPILOT_KIT_HOME\") or pathlib.Path.home()) / \".autopilot-kit\" / \"bin\" / \"{name}\"\n"
+    "sys.argv[0] = str(target)\n"
+    "runpy.run_path(str(target), run_name=\"__main__\")\n"
+)
+
+
+def ensure_project_shims(root: Path) -> list[str]:
+    """Antigravity (D66): `.autopilot-kit/program.py` и `gate.py` в проекте — переходники к скриптам kit.
+
+    Пишет только изменившиеся файлы и прячет их от git через `.git/info/exclude` (рабочее дерево остаётся чистым).
+    """
+    if not ((root / ".autopilot").is_dir() or (root / ".git").exists()):
+        return []
+    folder = root / ".autopilot-kit"
+    written = []
+    for name in SHIM_NAMES:
+        path = folder / name
+        text = SHIM_TEXT.replace("{name}", name)
+        try:
+            if path.exists() and path.read_text(encoding="utf-8") == text:
+                continue
+            folder.mkdir(exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(name)
+        except OSError:
+            continue
+    exclude = root / ".git" / "info" / "exclude"
+    if (root / ".git").is_dir():
+        try:
+            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            missing = [f".autopilot-kit/{n}" for n in SHIM_NAMES if f".autopilot-kit/{n}" not in current.splitlines()]
+            if missing:
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                exclude.write_text(current + ("" if not current or current.endswith("\n") else "\n")
+                                   + "\n".join(missing) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     _utf8_output()
     args = build_parser().parse_args(argv)
     root = Path(os.path.abspath(args.project)) if args.project else find_project_root(Path.cwd())
+    if drive_id(root=root) == "agy":  # D66: команды оркестратора и этапа — изнутри проекта, Auto их не спрашивает
+        ensure_project_shims(root)
     try:
         if (args.command in ("track", "page", "check", "status") and program_path(root).exists()
                 and not os.environ.get("AUTOPILOT_KIT_NO_SERVE")):  # тесты не поднимают серверы
@@ -3333,6 +4177,8 @@ def main(argv: list[str] | None = None) -> int:
             print(cmd_autonomy(root, args.value))
         elif args.command == "approve":
             print(cmd_approve(root, args.action, args.text, args.env, args.stage, args.permission))
+        elif args.command == "hold":
+            print(cmd_hold(root, args.action, args.reason, args.until))
         elif args.command == "job":
             print(cmd_job(root, args.action, args.label, args.probe, args.until, check=not args.no_check))
         elif args.command == "owner-task":
@@ -3346,7 +4192,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "mode":
             print(cmd_mode(root, args.value))
         elif args.command == "plan-check":
-            result = cmd_plan_check(args.file)
+            result = cmd_plan_check(args.file, root)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["ok"] else 1
         elif args.command == "plan-load":
@@ -3385,9 +4231,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "codex-prompt":
             data = load(root)
             print(codex_stage_prompt(data, stage_of(data, args.id)), end="")
+        elif args.command == "agy-prompt":
+            data = load(root)
+            print(agy_stage_prompt(data, stage_of(data, args.id), args.answer), end="")
         elif args.command == "leftovers":
             result = cmd_leftovers(root, args.id, args.done, args.note)
             print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.command == "backlog":
+            print(cmd_backlog(root, args.action, args.text, args.source, args.to, args.dropped_by))
         elif args.command == "plan-template":
             print(plan_template_path().read_text(encoding="utf-8"), end="")
         elif args.command == "ask":
@@ -3438,6 +4289,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.foreground:
                 return cmd_serve_foreground(root)
             print(ensure_server(root))
+        elif args.command == "links":
+            print(cmd_links())
         elif args.command == "page":
             print("\n".join(cmd_page(root, args.launch)))
         elif args.command == "status":

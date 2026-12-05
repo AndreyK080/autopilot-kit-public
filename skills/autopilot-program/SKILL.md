@@ -49,7 +49,21 @@ can change any decision later; you then pass the correction to the stage or the 
 | A failed stage (§5 `failed`) | if it was not repaired yet: `program.py stage repair <ID>` and send the stage session the reasons — «Почини: <причины>; гейт должен быть зелёным; сдай заново» (Codex: `codex-answer`). If it fails again: `program.py stage accept <ID>`, then §5b — the failures become the debt stage `<ID>f` with a repeated blind acceptance — and the next stage |
 | Partial delivery with items only the owner can lift | `stage continue` for the rest; those items → `owner-task add` |
 | Leftovers needing the owner (§5b) | `owner-task add`, not a blocking question |
+| A choice between options that has a recommendation (what runs in parallel, which window, where to move work, whom to give access, «may the stage do X while Y runs») | take the recommendation, record it (`ask` + `answer --assumption` when later stages need it), pass it to the stage; in the message: «Решил: …; скажите, если иначе». Never a question box |
+| Uncommitted project files that belong to no stage (`docs/` from the architect chat, the owner's notes) | **commit them yourself, locally**: `git add` the files by name — never `-A`, never a file a working stage is editing, never push, stash or reset — `git commit -m "Программа: документы"`; one line with the hash. A local commit is reversible, it is not the «irreversible» row |
+| An action beyond the owner's earlier approval (§3) that is reversible and on the owner's own systems (a copy `*.pre-…` and a rollback exist) | recommendation + record as an assumption; do not make «I will ask before stage X» — that is a wait. Irreversible or on a third party's side → the row above |
 | A crash, «продолжай» did not help twice | start a new stage session for the same stage with `start --adopt` (§8) once; then `owner-task add` and a push notification, and go to the next stage if it does not depend on this one |
+
+**The end-of-turn question box is not a way to wait (D60).** The app's next-step box (`wrap_up` `ask`, `blocked`, a button
+question, `AskUserQuestion`) stops the program exactly as a chat question does — the owner sees a banner and a session
+marked «waiting». Under full autonomy you use it for **one** thing: the push notification of an owner task the program
+cannot go on without (a password, an account, money, a license, client data, a legal call, an irreversible action;
+the D48 substitution below) — and then the same item is in `owner-task add`. A decision, a choice, «may I commit», «may
+the stage do X», a fact you can look up yourself — never: decide by the recommendation and write «Решил: …; скажите,
+если иначе» in the text, `wrap_up` without `ask` and without `blocked`. A question the owner has already answered, or
+that you answered yourself, is closed — do not bring it back into the box. Do not repeat «ждёт вашего слова…» in every
+message: what waits for the owner is on the dashboard and in the owner tasks; mention it when it is new. Measure of
+yourself: a day of work with no boxes with `blocked` except for real owner tasks.
 
 Owner tasks are shown on the dashboard and in the report; they never hold the program. The only thing that may
 still need the owner is technical: after a reboot or a long streak the app may not wake you — the watchdog (§1)
@@ -59,7 +73,7 @@ covers it.
 has no `PushNotification`, no `tabs_context`/`tabs_select` and no `ToolSearch`. Wherever this skill names one of
 them and the call fails as «no such tool», substitute: a *push notification* → end the turn with
 `mcp__ccd_turn__wrap_up` (put the one-line message/question into `recap`/`ask`, `blocked: true` when the owner's
-answer is needed — the app shows it as the next-step box and a banner); *list/select a browser tab* →
+answer is needed — only for an owner task, never for a decision, see D60 above; the app shows it as the next-step box and a banner); *list/select a browser tab* →
 `mcp__Claude_Browser__preview_list` + `mcp__ccd_view__show_pane` with `pane: "preview"` and the tab's `tab_id`;
 *load a tool by `ToolSearch`* → nothing to load, the tools are already available — call them directly. Try the
 named tool first; substitute only after the build refused it.
@@ -85,6 +99,7 @@ the tree, and the owner task stayed open an hour after the owner's «Приме�
   never skip §5a; `"not_applicable"` → drive `claude-gate`. `limits` records the confirmed drive in `program.json`
   (`drive`) and heals `orchestratorMachine`, so the watchdog never mistakes its own orchestrator for a foreign one.
   In Codex sessions cannot start sessions: go to §9.
+  In Antigravity (`ANTIGRAVITY_CONVERSATION_ID` set) there are no sessions to start either: go to §10.
 - **Folder.** The chat must be opened in the project folder (the app starts stage sessions only in the
   folder of the orchestrator's own project). If the current folder is the autopilot-kit repository (it has
   `kit/` and `pyproject.toml`), stop: «Откройте чат в папке проекта и вызовите /autopilot-program там».
@@ -156,6 +171,13 @@ the tree, and the owner task stayed open an hour after the owner's «Приме�
   with a one-line reminder — call it (load the tool by `ToolSearch` if needed), write no extra text, end the turn. The hook
   asks once per turn: if the app refuses («isn't open in any window»), that is fine, end the turn. Each stage session opens its own run's dashboard in its
   own panel (its prompt says so), so a look into a stage chat shows that stage's details.
+  **Why the panel vanishes, and the permanent address (D67).** The tab lives in the chat's own preview context, and the app drops it: after 30 minutes
+  without activity in the chat (`WarmLifecycle … Idle timeout reached, disconnecting`), when it pauses an idle chat under memory pressure (`CliGovernor … evicting`; it keeps
+  at most 6 live sessions), after an app restart. The page server survives all of that (fixed port, restarted by `track`/`watch`), only the tab is gone — and `show_pane`
+  cannot bring it back while the chat is not on screen (most wake-ups: 269 refusals of 303 calls in three days). So: (1) at every turn still go through steps 3–5 — it costs seconds
+  and puts the tab back for the owner's next visit; a refusal is normal, say nothing about it beyond one line; (2) `program.py links` prints the permanent address of every program
+  on the machine and whether its server answers — give it to the owner once («закладка в браузере всегда откроет дашборд, даже когда панель чата погасла») and again whenever
+  the owner says the panel is gone.
 - **Watchdog for restarts (D28).** A reboot, a closed app, a lost network or sleep breaks the turn a stage was in;
   nothing then wakes it or you. One app task per machine **and per app profile** keeps every program going
   (D48: scheduled tasks live in the app profile — another profile on the same machine does not see them, so each
@@ -220,6 +242,37 @@ builds the tickets from them. What a stage needs from the plan: unambiguous scop
 acceptance criteria (a command, a test, an observable behaviour), the decisions already taken, what earlier
 stages hand over, and which sections of the detailed documents to read. Never write tickets or code steps into
 the plan, and never copy whole documents into it — reference them.
+
+**Two kinds of criteria (T24.1).** «Code and tests» criteria are checked by the blind acceptance at delivery. A
+criterion that is visible only on real data or on the server («works live», a measurement run) cannot be checked
+there and is doomed to «частично» — it is written as its own line starting `Живой замер:` and names **where and
+when** («где: AI-сервер, когда: в этом этапе после выкладки»). `plan-check` warns when «где» or «когда» is missing;
+`brief` shows the live lines apart from the acceptance criteria, so the stage does the measurement and reports it.
+Never write a «works live» criterion on a stage whose result is only code.
+
+**Permissions before the stage starts (T30.3).** `program.py next` returns `preflight`: the lines of the next stage
+that will need the owner's word while it runs — live measurements, paid requests and quotas, GPU time, deploys,
+deletions. Stages used to stop for hours on a phrase the owner had to paste into the stage chat. When `preflight` is
+not empty, ask **before** `start`, in one message, as approval questions (`program.py ask … --approval --stage <ID>`,
+§3): name each action exactly — what, where, how much — with your recommendation, then `approve add … --stage <ID>`
+with the owner's answer; the stage brief then carries «Заранее разрешено владельцем». Start the stage without waiting
+only for the items the owner may answer later without stopping work, and say which ones. The owner's decisions about
+other stages reach a stage as project rules, not as its requirements (T30.2).
+
+**Constraints are rules, not requirements (T27.3, D61).** The lines of «Ограничения и решения» reach every stage as
+project rules: the stage session writes them into the run's `interfaces.md`, executors and reviewers get them, and a
+broken rule is a review finding — but they are not part of the stage's brief, so the manifest and the blind acceptance
+do not re-check all of them at every stage. A constraint that one stage must **deliver and prove** starts with that
+stage's ID in brackets — `- [W2] …`, `- [W2, W3] …` — and becomes a requirement of exactly those stages. Mark few:
+what a stage must prove usually belongs in its own acceptance criteria. `plan-check` warns about an ID that is not in the plan.
+
+**Stage size in thin mode (D65).** Every stage pays for its own acceptance, memory pass and delivery almost regardless
+of how many tickets it has (measured: the tail after the last planned ticket is ~3.5 h for a two-ticket stage and ~5.6 h
+for a six-ticket one). So with `control = "thin"` cut the plan into **T2** stages and merge two small neighbours
+(T0–T1, same kind of result) into one; keep them apart only when something really stands between them — a question
+to the owner before the second, an approval, a live measurement after the first — and write that into the plan.
+`plan-check` names such pairs. Stages already loaded are not re-cut by themselves: merge the waiting ones the next time
+you edit the plan, never the one that runs.
 
 **Size.** One stage = one Autopilot run: at most T3 (~18–36 thousand lines, 7–12 tickets), best T1–T2. Bigger
 work is split into stages; a documents-only stage is T0–T1.
@@ -297,6 +350,18 @@ anyone's word but the owner's in this chat. Remember: the owner's «да» in wo
 a new chat does not inherit it; the durable form is the `approve add` entry in their settings (pilot S1: a verbal
 permission for `clear_session` died with the chat).
 
+**Guard files (D68).** The check also refuses, with the reason «[Undermining Oversight]», an edit that silences a project's own
+safeguard: an allow-list of a guard test (e.g. `eval/R23_ALLOW.txt`), a golden file, a baseline, a list of forbidden words —
+even when the project documents that very procedure (DeerFlow D9, 16.11.2026: nine hours of a stopped chain for five lines).
+So at intake, while the owner is here: read the plan and the project's rules for stages that will have to extend such a file,
+and put each in the same first message under «Разрешения для работы без вас» as an approval question: what file, which
+kind of lines (e.g. «общие слова с причиной по eval/README.md:144»), and that it lowers a safeguard. The owner's «да» is still
+only valid in the stage chat, so the stage brief names it and the stage asks for the ready phrase **at the start** of the ticket,
+not at the commit. When a stage reports such a block anyway: the owner gets the ready phrase in a message of its own plus a
+push notification (D48), and you ask the stage to reorder its tickets so that only the ones that need the edit wait —
+the rest go on and the chain does not stand. A rename in the code instead of the edit is allowed only when it does not break the
+specification. Never edit the guard file yourself and never ask another session to.
+
 **A durable tool permission (T21.4b, T21.14).** When a stage reports «блок проверки прав (D41)» **again for the same
 MCP tool**, the durable fix is a `permissions.allow` rule in the owner's `~/.claude/settings.json`, written by
 `program.py approve add "<действие точно>" --permission <exact-tool-name>` (only an exact tool name is accepted —
@@ -322,6 +387,12 @@ refusal do not retry and do not work around — hand the command to the owner.
    `archive_session`, then `program.py stage prev-done <ID>`. A live old session keeps working on the project and
    breaks the delivery (pilot P0: it deleted the new run's documents); `bind`, `check` and `watch` warn while it is
    open.
+   **Before starting, one line of planning (T24.1) — never skip it:** what is idle now (the GPU, cores, a server
+   slot) and can work while this stage runs; what in the stage can start earlier, run in parallel, or be merged with a
+   neighbour (is the stage order still sensible — a check that waits for the next stage while the hardware stands
+   free is a lost day); and whether the stage collides with the windows of other projects on the same server
+   (restarts, long runs). Change the order or the plan (`stage add/set`) when the answer is not «no». Say the
+   result to the owner in the stage-start line only when it changed something.
 2. Limits first (§5a, `--phase start`): `pause` → do §5a instead of the steps below. Then
    `program.py start <ID>` (`--adopt` for an open run, §2). It refuses a second run in the folder — never
    work around it.
@@ -403,6 +474,20 @@ Check the limits (§5a, `--phase running`), then run `program.py check --record`
     never answer it yourself, never from a recommendation.
   The stage sessions tell the owner to answer here; if the owner still answers inside a stage session, the next
   wake-up shows it — do not forward the same answer twice.
+- **the stage waits for an outside event, not for the owner** (T29.8) — a server window you are to announce («окно
+  открыто»), a scheduled window, a limit reset. The stage records it with `program.py hold set --reason … --until …`,
+  and the watchdog does not wake it until then (`watch --json` says «этап … ждёт до …: … — не бужу»). This is normal:
+  end your turn, do not ping the stage. **You own the event:** when the window opens, send the stage «окно открыто»
+  at once — a stage on hold is woken by nobody else. `program.py hold show` prints the record; if the stage waits
+  for a window but recorded nothing, tell it once to record the hold.
+- **`gate_timeout`** (T29.7) — the run is delivered, but the project gate at delivery twice ran out of its time limit
+  and no test failure is visible: usually another program's tests are running on the same machine. The stage is
+  **not** failed and stays `running`: never `stage repair`, never send the stage «почини гейт». Wait until the other
+  program's gate is done (or ~15 minutes) and run `check --record` again — once it fits, the stage is delivered as
+  usual. The same verdict a third time → one line to the owner: «Гейт этапа <ID> не укладывается в предел времени —
+  машина занята тестами другой программы; жду и повторяю» and keep retrying on your next wake-ups; raise
+  `timeout_seconds` in `.autopilot-kit/project.toml` only when the suite alone no longer fits (a reversible change
+  of your own project file — do it and say so).
 - **`unfinished`** or **`not_started`** — the run is neither done nor waiting for the owner. This is
   usually normal: a stage session ends its turn while a background subagent works (an independent
   review, the coverage check G2) and wakes by itself when it returns. Check the session (`get_session`):
@@ -418,7 +503,13 @@ Check the limits (§5a, `--phase running`), then run `program.py check --record`
     the tree facts — fresh commits/files, the test count, the gate. The claimed agent never ran or died →
     **one** ping to the stage naming what has already landed in the tree (e.g. «было 237 тестов, стало
     251») and telling it to restart or finish the work **inside its turn** (STAGE_RULES forbids ending a
-    turn with a live background executor); the same claim again with no progress → the owner;
+    turn with a live background executor); the same claim again with no progress → the owner.
+    **Drive `claude` (subscription) is different (D62):** there background agents survive the end of a turn —
+    3 losses in 878 launches, all after the chat process restarted — so the stage's rules tell it to launch a
+    wave, **end its turn** and be woken by the subagent's notification, never to poll. On that drive «жду
+    уведомления» is the normal state, handled by the line above; verify by `list_events` and the tree only when
+    the same wait repeats with no progress, or after a restart of the app or the chat process. The prohibition
+    stays for `claude-gate`, where the pilot saw agents die at the turn boundary;
   - a question to the owner without `ap.py ask` → handle as `waiting`;
   - subscription limit → §5a (`pause`); a gateway quota refusal (`429 … quota … will reset at …`) → §5a
     «Gateway quota» (`quota-pause`, T21.9); a crash or a refused tool → tell the owner what happened; stop;
@@ -469,15 +560,63 @@ while a delivered stage has untriaged leftovers.
    - **belongs to a later stage's scope** → add it to that stage's «Входит» in `.autopilot/PROGRAM-PLAN.md` as
      `долг <ID>: …` with the file and line where the source gives them;
    - **too big for that, or it blocks later stages** (correctness of a shared component, security) → a new stage
-     `<ID>f · Долг <ID>` (T0–T1) right after the stage that runs now; its criteria are the items, and when the
+     `<ID>f · Долг <ID>` (T0–T1) written into the plan **right after the stage that runs now**: `plan-load` puts a
+     new stage at its place in the plan and the waiting stages follow the plan's order, so the debt stage runs
+     before the later ones — never move its items into another stage by hand to get around the order. Its criteria
+     are the items, and when the
      stage was accepted with a red blind acceptance, **a repeated blind acceptance on the criteria of <ID>**;
    - **needs the owner** (an action only the owner can do, a decision, money, data) → `program.py ask … --stage <where
      it blocks>`;
    - `deferred` inside the stage's scope → `stage continue` (§5), not this list.
-3. `program.py plan-check` and `plan-load` (started and delivered stages are not touched), then
+3. `program.py plan-check` and `plan-load` (started and delivered stages are not touched). **Read `queue` in the
+   `plan-check` answer before loading (T26.2):** `now` is the order the waiting stages run in today, `afterLoad` the
+   order after this plan is loaded — the order of the plan's sections. A warning «изменит порядок выполнения» means
+   a stage gets ahead of one that is waiting now: if the order was fixed by the owner's decision («G1 после W2»),
+   move the sections in the plan file first, never restore the order by hand after the load. Then
    `program.py leftovers <ID> --done --note "<куда что ушло: этапы, новый этап долга, вопросы>"`.
 4. One message to the owner, after the track line: a table «группа → сколько → куда», the new debt stage if
    any, the new questions. Then §4 step 1.
+
+**Debt as one ticket (T27.4, D61, opt-in).** When the project's `.autopilot-kit/project.toml` has `debt = "t0"`
+(top-level or in `[program]`; `program.py leftovers <ID>` then prints `debtPolicy`), a debt stage is a list of edits,
+not a new feature: write it into the plan with `Размер: T0`, its criteria are the debt items themselves (one checkable
+line each, with the file where the source names it), and nothing else goes into «Входит». The stage brief then tells
+the run to fly it as one ticket at depth `strict`, with no point reviews, and to give the blind acceptance only the
+debt items. A debt stage bigger than T0 needs its reason in the stage goal (the edits are plainly over ~3 thousand
+lines) — `plan-check` warns otherwise. Without the key nothing changes: a debt stage is an ordinary run (T0–T1).
+
+**Thin control (D65, opt-in).** When the project's `.autopilot-kit/project.toml` has `control = "thin"` (top-level or in
+`[program]`; `kit doctor --projects` shows the mode), the kit stops re-checking what the Autopilot run already checked:
+the Stop hook does not run the gate while a run is going on, and `program.py check` fails a stage only for **hard
+reasons** — a red project gate at delivery, no landing commit, a ticket that is not done, G2/G3 not passed, no blind
+acceptance at all. Blind-acceptance mismatches do **not** fail the stage and get no repair round: the run has already
+looked twice and landed with its caveat. They arrive in the verdict and in `leftovers` as three groups — `goal`,
+`wording`, `live` — and the stage is `passed` «с остатком». Do not send the stage back to «fix the mismatches» and do
+not call `stage repair` for them; `stage repair` is for the hard reasons only. `thin` also implies `acceptance = "goal"`
+and `debt = "t0"`.
+**Leftovers travel by themselves (T29.3).** When `check --record` (or `stage accept`) delivers a stage in thin mode,
+the `goal` mismatches — and the failure reasons of a stage accepted as is — are written into the backlog addressed to
+the next waiting stage (at most ten per stage, the rest to the one after), the stage is marked triaged, and the next
+stage's brief carries them as «Остаток прошлых этапов — входит в этот этап»: they are its requirements and its blind
+acceptance checks them. So in thin mode you do **not** triage item by item and do **not** run `leftovers --done`:
+read the `carried` line of the verdict, tell the owner one line («Этап <ID> сдан с остатком: N пунктов ушло в <ID>»)
+and start the next stage. `wording`, `live` and reviewers' concerns stay in `PROGRESS.md` and the report. A separate
+debt stage `<ID>f` (size T0) is written only when the leftovers block the next stage or plainly do not fit beside its
+own work — then move those backlog items to it in the plan's «Входит». `backlog check` (and the track line) shows an
+item with nowhere to go — no waiting stage left: ask the owner once whether to add a stage or drop it.
+
+**Acceptance policy `goal` (T24.2, opt-in).** When the project's `.autopilot-kit/project.toml` has
+`acceptance = "goal"` (top-level or in `[program]`), only blind-acceptance mismatches **about the goal** fail a stage
+(and get the one repair of D30). Two kinds go to the leftovers instead, in groups of their own:
+- `wording` — a formulation or a number in a document (AGENTS.md, ADR, SYSTEM_SPEC…). Fix it in the next doc pass of
+  a later stage, or drop it with the owner's name. A debt **stage** is not made for wording.
+- `live` — «not verified by the acceptance» (no stand, no access). It must **not** be thrown away: turn it into a
+  concrete live measurement — a line `Живой замер: … где: … когда: …` in the criteria of a named later stage.
+Every such item goes into the backlog before `leftovers --done` is accepted: `program.py backlog add --from <ID>
+--text "…" --to <stage>` (the stage must not be delivered yet) or `--dropped-by "<who and when>"` (only the
+owner's decision). An item without a stage is the owner's most common finding — the tool refuses to create one.
+`program.py backlog check` lists items that lead nowhere (the target stage was skipped or delivered); the track line
+warns about them, the report prints the backlog. With the default `strict` policy nothing of this changes.
 
 ## 5a. Subscription limits: pause and resume by themselves (D22)
 
@@ -656,3 +795,47 @@ checks them; `--exec-arg` replaces the defaults), the owner runs the stage: `pro
 `program.py prompt <ID> --manual` in a code block with «Откройте новый чат Codex в папке проекта и отправьте
 эти строки по очереди»; when the owner comes back with `/autopilot-program`, `program.py check --record` and act
 as in §5 — the owner answers in the stage chat.
+
+## 10. Antigravity (D66: a stage is a subagent)
+
+In Antigravity (`ANTIGRAVITY_CONVERSATION_ID` set; `program.py` records drive `agy`) everything of §1 (project setup
+by the steps of `autopilot-init` — it knows Antigravity), §2, §3, §5 (verdicts), §5b (leftovers), §6 and §7 is the
+same. What differs is how a stage runs.
+
+**Commands.** The first `program.py` call (with the full path to the kit's `bin`) writes project shims
+`.autopilot-kit/program.py` and `.autopilot-kit/gate.py` (hidden from git). From then on run every kit command as
+`python .autopilot-kit/program.py <command>` from the project folder: the permission preset Auto stops at each new
+command line to a script in the home folder («safety check did not reach a decision»), but not at commands inside the
+project. Everywhere below, `program.py` means the shim.
+
+Other differences. The Claude-only tools (`start_session`, `SendMessage`, `get_usage`, scheduled
+tasks, `set_pinned`, `show_pane`, `preview_start`, the session pool) and the Codex ones (`codex-run`, thread automations)
+do not exist here — do not look for them. There is no watchdog and no automatic pause by subscription limits: skip
+§4's pool and §5a. Register yourself once: `program.py orchestrator "$env:ANTIGRAVITY_CONVERSATION_ID"`.
+If the project setup of §1 has just created `.agents/hooks.json` and `.agents/agents/`, the App does not see them yet
+(it reads hooks and roles at start): finish the intake and the questions (§2–§3), then tell the owner «Полностью
+перезапустите Antigravity и напишите /autopilot-program — программа продолжит с первого этапа» and end the turn.
+
+**Your chat** is the program's home; every message starts with `program.py track`. The dashboard is the links it
+prints. Roles of Autopilot are `.agents/agents/` (installed by the project setup); there is no `autopilot-roles` here.
+Tell the owner once, at the start: the App settings for a program — permission preset **Auto**, main model
+**Gemini 4 Argon** (a stage subagent inherits your model; under «Orchestrator (Argon)» it runs on the worker model —
+faster and cheaper, but the stage's planning and reviews are not Argon-level).
+
+**A stage runs as a subagent of this chat**, one at a time, while you wait:
+1. `program.py next --json` (questions → owner, as §3), `program.py start <ID>`, commit the program files (§4 step 3).
+2. `program.py agy-prompt <ID>` prints the stage brief. Start `invoke_subagent` with `TypeName = self` and that text
+   **verbatim** as its task. Do not write project code yourself and do not end your turn while the stage subagent runs:
+   wait for its final message (it calls `autopilot-stage`, which runs the whole Autopilot with its own subagents).
+3. When it finishes: `program.py check --record` and act as in §5:
+   - `passed` → commit, §5b leftovers, then the next stage from step 1 — in the same turn, without asking the owner.
+   - `waiting`, or `unfinished` with a question in the subagent's last message → questions the program already answers
+     you answer yourself (§0); otherwise the question to the owner in the §5 format and end the turn. The owner's reply
+     → `program.py agy-prompt <ID> --answer "<слова владельца>"` and a **new** `self` subagent with that text: it
+     continues the same run by `.autopilot/state.js`. An irreversible action — only the owner's explicit «да».
+   - `unfinished` with no question (the subagent died, timed out, the App stopped it) → once a new subagent with
+     `agy-prompt <ID> --answer "Продолжай прогон Autopilot с места остановки"`; the second time → the owner.
+   - `failed` → §5 options; «repair» = a new subagent with `agy-prompt <ID> --answer "<причины>"`.
+
+**When your turn stops** (a quota, an App error, a restart) the program is not lost: the owner writes
+`/autopilot-program` (or «продолжай») and you continue by §8 — `program.py check --record` first, then step 3 or 1.

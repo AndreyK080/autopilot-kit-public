@@ -648,3 +648,12 @@ def test_doctor_projects_warn_about_drive_inside_gate(tmp_path, monkeypatch):
     run = lambda args: subprocess.CompletedProcess(args, 0, stdout="kit-ok\n", stderr="")
     rows = [r for r in projects.check_project(root, which, run) if "фиксация привода" in r[0]]
     assert rows and rows[0][1] == projects.WARN and "gate.drive" in rows[0][2]
+
+
+def test_orchestrator_moved_to_antigravity_takes_live_drive(proj, monkeypatch):
+    # D66: программа велась на claude-gate и переехала в Antigravity — живой признак сильнее записанного привода
+    program.cmd_orchestrator(proj, "local_orch", {"plan": {"status": "not_applicable"}})
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "c1")
+    program.cmd_orchestrator(proj, "c1")
+    data = program.load(proj)
+    assert data["drive"] == "agy" and data["orchestratorMachine"].endswith("|agy")

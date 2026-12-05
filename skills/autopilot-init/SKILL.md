@@ -16,6 +16,8 @@ Answer in the owner's language. Do not start `/autopilot` and do not write produ
 - The kit location is the single line in `~/.autopilot-kit/kit_path` (PowerShell: `$HOME\.autopilot-kit\kit_path`).
   If the file is missing, tell the owner: «Запустите python -m kit install в папке autopilot-kit» and stop.
   Do not search the disk.
+- **Antigravity** (D64): the variable `ANTIGRAVITY_CONVERSATION_ID` is set in your terminal. The steps are the same; the
+  differences are marked «Antigravity» below.
 
 ## 2. Read the project
 
@@ -47,7 +49,8 @@ Push-Location $kit; try { python -m kit project init --template generic --path "
 ```
 
 Show the owner its output. It creates `CLAUDE.md`, `AGENTS.md`, `.claude/settings.json` (permissions + Stop hook of the gate for Claude Code),
-`.codex/hooks.json` (the same Stop hook for Codex) and `.autopilot-kit/project.toml`. Files that already exist are never
+`.codex/hooks.json` (the same Stop hook for Codex), `.agents/hooks.json` and `.agents/agents/` (the gate hook and the
+Autopilot roles for Antigravity) and `.autopilot-kit/project.toml`. Files that already exist are never
 overwritten: the template lands beside them as `*.kit-new`; `settings.json` and `hooks.json` are merged. If a `*.kit-new` appears, read both files, merge the useful rules into the
 owner's file yourself, then delete the `*.kit-new` and tell the owner what you took.
 The template's `.gitignore` also keeps `.claude/launch.json` out of git (T21.11): that configuration is
@@ -64,6 +67,13 @@ Edit only these places, with the smallest change:
    If nothing checkable exists yet, write the command the documents promise (for pytest an empty suite is tolerated by
    the hook) or leave `commands = []`; an empty list means the gate passes without checking anything — say so plainly.
    Keep the `timeout_seconds`; raise it only for a known slow suite.
+   When the full suite runs longer than about 10 minutes, also write a short `hook_commands = [...]` (the fast subset:
+   unit tests without the slow modules) under `[gate]` (T20.4): the Stop hook runs it after every turn, the manual
+   gate and the stage acceptance run the full `commands`. The app aborts a turn without output after ~1000 seconds
+   («Try again»), so a hook set must stay well under 15 minutes.
+   A hook that times out without a single red test is not a failure (D69): the gate says so, and `doctor --projects`
+   warns until `hook_commands` is set. Edits to `*.md`/`*.markdown`/`*.rst` after a green hook run do not trigger a new
+   one (`hook_ignore` in `[gate]` overrides the masks; `[]` turns it off).
 2. `AGENTS.md` → section «Стек и запуск»: language/version, environment, how to run checks and the app, key folders,
    constraints from the documents. Replace the placeholder comment **and** the line «Не определено…». Write in the
    language of the existing `AGENTS.md`. Mark what you inferred rather than read («по импортам», «догадка»). Keep
@@ -73,7 +83,7 @@ Edit only these places, with the smallest change:
    subcommand, e.g. `uv run`, `npm test`, `.venv\Scripts\python -m pytest`), never the full command with its flags,
    in both forms `Bash(<prefix> *)` and `PowerShell(<prefix> *)`. Skip commands with `&&`, pipes or redirects.
    Do not add anything else and never touch `deny` or `hooks` (nor `.codex/hooks.json`). Codex needs no allow-list
-   here: its gate runs from the Stop hook and from the rule in `AGENTS.md`.
+   here: its gate runs from the Stop hook and from the rule in `AGENTS.md`. Antigravity needs none either (preset Auto).
 
 **Files:** read with UTF-8 (`Get-Content -Encoding UTF8`) and write UTF-8 without BOM (`[IO.File]::WriteAllText(path, text)`
 or your editor tool), never `>` or `Set-Content` without `-Encoding`: the files contain Cyrillic.
@@ -98,3 +108,8 @@ gate itself still works by hand), then `/autopilot-roles` and `/autopilot semi: 
 In **Codex** the same: a new chat in this folder, trust the project's `.codex/` layer when asked and approve the new Stop hook
 once in `/hooks` (Codex skips hooks it has not been told to trust; the rule in `AGENTS.md` still holds the gate), then
 `$autopilot-roles` and `$autopilot semi: <task, link to the documents>`.
+In **Antigravity** (recipe `docs/ANTIGRAVITY.md` of the kit): the folder must be its own App project; fully restart the App
+(hooks and roles are read at start); permission preset **Auto**; main model **Orchestrator (Argon)** (plain Gemini 4 Argon
+for strong reviews); there is no `/autopilot-roles` — the roles are `.agents/agents/`; then a new chat and
+`/autopilot semi: <task, link to the documents>`. If `/autopilot` is not offered, the global copy in
+`~/.gemini/config/skills/autopilot` is missing — run `python -m kit install` in the kit folder.

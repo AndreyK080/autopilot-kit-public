@@ -26,6 +26,38 @@ def green_seams(monkeypatch):
     monkeypatch.setattr(commands.seams, "check", lambda _src: [{"seam": "шов", "ok": True, "detail": ""}])
 
 
+def test_install_puts_autopilot_and_init_into_antigravity_skills(remote, home, pin):
+    # D64: App Antigravity читает глобальные навыки из ~/.gemini/config/skills; программа и роли ему не нужны
+    (home / ".gemini").mkdir(parents=True)
+    assert commands.cmd_install(remote["url"], pin) == 0
+    agy = home / ".gemini" / "config" / "skills"
+    assert (agy / "autopilot" / "SKILL.md").read_text(encoding="utf-8") == "v1"
+    assert (agy / "autopilot-init" / "SKILL.md").exists()
+    assert (agy / "autopilot-program" / "SKILL.md").exists()  # D66: программа и в Antigravity
+    assert not (agy / "autopilot-roles").exists() and not (agy / "autopilot-setup").exists()
+
+    assert (home / ".claude" / "skills" / "autopilot-program").exists()
+
+
+def test_agy_stage_copy_is_model_invocable(home, tmp_path):
+    # D66: autopilot в Antigravity только для человека (disable-model-invocation); субагент-этап вызывает autopilot-stage
+    src = tmp_path / "src"
+    (src / "phases").mkdir(parents=True)
+    skill = ["---", "name: autopilot", "description: x", "disable-model-invocation: true", "---", "тело", ""]
+    (src / "SKILL.md").write_text(chr(10).join(skill), encoding="utf-8")
+    (home / ".gemini").mkdir(parents=True)
+    assert "autopilot-stage" in upstream.install_agy_stage_copy(src)
+    text = (home / ".gemini" / "config" / "skills" / "autopilot-stage" / "SKILL.md").read_text(encoding="utf-8")
+    assert "name: autopilot-stage" in text and "disable-model-invocation" not in text and text.rstrip().endswith("тело")
+
+
+def test_install_skips_antigravity_skills_without_gemini(remote, home, pin):
+    assert commands.cmd_install(remote["url"], pin) == 0
+    assert not (home / ".gemini").exists()
+    assert len(upstream.default_targets()) == 2
+    assert upstream.install_agy_stage_copy(remote["url"]) is None
+
+
 def test_install_status_install_again(remote, home, pin, capsys):
     assert commands.cmd_install(remote["url"], pin) == 0
     targets = upstream.default_targets()

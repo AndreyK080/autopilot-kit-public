@@ -25,6 +25,7 @@ ANTHROPIC_BASE_URL признаком привода НЕ является: по
 import argparse
 import difflib
 import hashlib
+import fnmatch
 import json
 import os
 import re
@@ -40,6 +41,8 @@ from pathlib import Path
 TAIL_CHARS = 4000
 DEFAULT_TIMEOUT = 600
 LOOP_LIMIT = 2  # столько провалов подряд (с stop_hook_active) — и остановку пропускаем
+HOOK_SCOPES = ("full", "changed")
+DEFAULT_HOOK_IGNORE = ("*.md", "*.markdown", "*.rst")  # D69: правка документации не меняет результат тестов; `hook_ignore = []` отключает
 PYTEST_NO_TESTS = 5  # код выхода pytest «не собрано ни одного теста»
 PYTEST_FAILED = 1  # код выхода pytest «есть упавшие тесты»; остальные коды (прерван, ошибка вызова) не повторяются
 FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$")
@@ -62,6 +65,8 @@ def drive_of(env: dict | None = None) -> str:
         return GATE_HOST
     if env.get("CODEX_THREAD_ID"):
         return "codex"
+    if env.get("ANTIGRAVITY_CONVERSATION_ID"):  # D64: есть и в хуке, и в терминале агента (живой замер App 2.32.1)
+        return "agy"
     if env.get("CLAUDECODE"):
         return "claude"
     return "unknown"
@@ -82,6 +87,22 @@ def pinned_drive(project: Path | None = None) -> str | None:
         if drive in DRIVES:
             return drive
     return None
+
+
+CONTROL_POLICIES = ("full", "thin")
+
+
+def control_policy(project: Path) -> str:
+    """Режим надстройки проекта (D65): `full` — прежнее поведение; `thin` — гейт в хуке молчит во время прогона
+    Autopilot, сдачу этапа проверяет ядро. Ключ `control` в `.autopilot-kit/project.toml`: верхний или в `[program]`;
+    ключа нет, значение неизвестно или файл не читается — `full`."""
+    try:
+        data = tomllib.loads((Path(project) / ".autopilot-kit" / "project.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "full"
+    program = data.get("program")
+    value = data.get("control") or (program.get("control") if isinstance(program, dict) else None)
+    return value if value in CONTROL_POLICIES else "full"
 
 
 def is_pytest(command: str) -> bool:
@@ -122,7 +143,7 @@ def log_run(project: Path, mode: str, host: str | None, result: str, record: dic
     """Строка журнала гейта (T17.3). Пишется только в настроенный проект; ошибка записи гейт не ломает.
 
     result: pass, block, loop-release (отпуск по защите от зацикливания), skip-waiting (Autopilot ждёт владельца),
-    skip-program-chat (чат оркестратора или сторожа), skip-unchanged (проект не менялся с зелёного гейта, D51), pane-reminder (D38), not-configured, config-error.
+    skip-program-chat (чат оркестратора или сторожа), skip-unchanged (проект не менялся с зелёного гейта, D51), skip-in-flight (таски прогона в работе, D61), skip-run (идёт прогон Autopilot: Antigravity, D64; тонкий режим проекта, D65), skip-max-steps (Antigravity: лимит шагов, D64), pane-reminder (D38), not-configured, config-error.
     """
     if not (project / ".autopilot-kit").is_dir():
         return
@@ -162,8 +183,24 @@ def load_config(project: Path) -> dict | None:
                                       or not all(isinstance(c, str) for c in hook_commands)):
         raise ValueError("gate.hook_commands должен быть непустым списком строк")
     # D51: быстрый набор для хука Stop (приложение обрывает ход без вывода ~1000 с); полный `commands` — для приёмки и ручного гейта
-    return {"commands": commands, "timeout": timeout, "hook_commands": hook_commands,
-            "hook_timeout": int(gate.get("hook_timeout_seconds", min(timeout, HOOK_SLOW_SECONDS)))}
+    ignore = gate.get("hook_ignore", list(DEFAULT_HOOK_IGNORE))
+    if not isinstance(ignore, list) or not all(isinstance(c, str) for c in ignore):
+        raise ValueError("gate.hook_ignore должен быть списком строк (масок файлов)")
+    scope = gate.get("hook_scope", "full")
+    if scope not in HOOK_SCOPES:
+        raise ValueError("gate.hook_scope должен быть `full` или `changed`")
+    return {"commands": commands, "timeout": timeout, "hook_commands": hook_commands, "hook_scope": scope,
+            "hook_timeout": int(gate.get("hook_timeout_seconds", min(timeout, HOOK_SLOW_SECONDS))),
+            "hook_ignore": ignore}
+
+
+def hook_ignore(project: Path) -> tuple[str, ...]:
+    """Маски файлов, правка которых не требует нового прогона гейта в хуке (D69). Плохой конфиг — маски по умолчанию."""
+    try:
+        config = load_config(project)
+    except (ValueError, OSError, tomllib.TOMLDecodeError):
+        config = None
+    return tuple(config["hook_ignore"]) if config else DEFAULT_HOOK_IGNORE
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -191,6 +228,123 @@ def autopilot_waiting(project: Path) -> str | None:
     return kind if isinstance(kind, str) and kind else None
 
 
+IN_FLIGHT = ("in-progress", "repair")  # статусы таска в ap.py: исполнитель пишет код или чинит по дозапросу
+
+
+def autopilot_in_flight(project: Path) -> list[str]:
+    """Номера тасков идущего прогона, над которыми сейчас работают исполнители (T27.2, D61); нет таких — пусто.
+
+    Пока таск в работе, дерево заведомо недописано, а проверку после каждого таска диспетчер делает сам; полный набор
+    остаётся на сдаче таска, в ручном гейте и в `check`. Сданный прогон и нечитаемый `state.js` — пусто: гейт идёт.
+    """
+    state = autopilot_state(project) or {}
+    if state.get("finishedAt"):
+        return []
+    tickets = state.get("tickets")
+    return [str(t.get("id")) for t in tickets if isinstance(t, dict) and t.get("status") in IN_FLIGHT] \
+        if isinstance(tickets, list) else []
+
+
+RUN_FRESH_SECONDS = 12 * 3600  # D64: брошенный прогон (state.js не менялся полсуток) не отключает гейт навсегда
+
+
+def autopilot_run_active(project: Path) -> bool:
+    """Идёт ли прогон Autopilot: есть state.js без finishedAt, и он менялся за последние 12 часов (D64)."""
+    state = autopilot_state(project)
+    if not state or state.get("finishedAt"):
+        return False
+    try:
+        age = time.time() - (project / ".autopilot" / "state.js").stat().st_mtime
+    except OSError:
+        return False
+    return age < RUN_FRESH_SECONDS
+
+
+PROGRESS_LINE = re.compile(r"^([.sxXFE]+)\s*\[\s*(\d+)%\]\s*$", re.M)
+FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) \S+::", re.M)
+PROGRESS_NOTE = re.compile(r"\[дошло до (\d+)%, красных в дошедшей части: (\d+)\]")
+
+
+class Progress:
+    """Что успел pytest до обрыва по времени (D69): дошедшая доля и число красных точек в выводе."""
+
+    def __init__(self, percent: int, red: int):
+        self.percent, self.red = percent, red
+
+    def line(self) -> str:
+        return f"[дошло до {self.percent}%, красных в дошедшей части: {self.red}]"
+
+
+def timeout_progress(output: str) -> Progress | None:
+    """None — вывод не похож на pytest (доли нет). Считается по всему выводу, а не по хвосту в 4000 символов."""
+    rows = PROGRESS_LINE.findall(output)
+    if not rows:
+        return None
+    red = sum(chars.count("F") + chars.count("E") for chars, _ in rows) + len(FAILED_LINE.findall(output))
+    return Progress(int(rows[-1][1]), red)
+
+
+SCOPE_FULL_TRIGGERS = ("conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "requirements.txt")
+SCOPE_MAX_FILES = 60  # длина командной строки Windows ~8000 символов
+
+
+def _test_files(project: Path) -> list[str]:
+    found = []
+    for folder, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "venv", "__pycache__")]
+        for name in files:
+            if name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py")):
+                found.append(Path(folder, name).relative_to(project).as_posix())
+    return sorted(found)
+
+
+def related_tests(project: Path, ignore: tuple[str, ...] = ()) -> list[str] | None:
+    """Файлы тестов, связанные с правками рабочего дерева (D69): сами изменённые тесты и тесты, в тексте которых
+    упомянуто имя изменённого файла (модуль — без `.py`). None — связь не определить (не git, правка conftest/настроек
+    pytest или связанных файлов слишком много): хук идёт полным набором."""
+    status = _git(project, "status", "--porcelain=v1", "-z", "-uall")
+    if status is None:
+        return None
+    items, index, changed = status.split("\0"), 0, []
+    while index < len(items):
+        entry, index = items[index], index + 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code[0] in "RC":
+            index += 1
+        if path.startswith(SERVICE_PREFIXES) or _ignored(path, ignore) or "D" in code:
+            continue
+        changed.append(path)
+    tests = _test_files(project)
+    related: set[str] = set()
+    texts: dict[str, str] = {}
+    for path in changed:
+        name = path.rsplit("/", 1)[-1]
+        if name in SCOPE_FULL_TRIGGERS:
+            return None
+        if path in tests:
+            related.add(path)
+            continue
+        token = name[:-3] if name.endswith(".py") else name
+        pattern = re.compile(r"(?<![\w])" + re.escape(token) + r"(?![\w])")
+        for test in tests:
+            if test not in texts:
+                try:
+                    texts[test] = (project / test).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    texts[test] = ""
+            if pattern.search(texts[test]):
+                related.add(test)
+    return None if len(related) > SCOPE_MAX_FILES else sorted(related)
+
+
+def scoped_commands(commands: list[str], tests: list[str]) -> list[str]:
+    """pytest-команды получают список связанных тестов; остальные команды остаются как есть."""
+    quoted = " ".join(f'"{t}"' for t in tests)
+    return [f"{c} {quoted}" if is_pytest(c) else c for c in commands if tests or not is_pytest(c)]
+
+
 def run_command(command: str, cwd: Path, timeout: int, tail: bool = True) -> tuple[int | None, str]:
     """(код выхода или None при таймауте, хвост вывода ≤ 4000 символов; tail=False — весь вывод)."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -205,8 +359,15 @@ def run_command(command: str, cwd: Path, timeout: int, tail: bool = True) -> tup
         _kill_tree(proc)
         out, _ = proc.communicate()
         code, note = None, f"[превышен таймаут {timeout} с]\n"
-    text = note + out.decode("utf-8", errors="replace")
-    return code, text[-TAIL_CHARS:] if tail else text
+        progress = timeout_progress(out.decode("utf-8", errors="replace"))
+        if progress:
+            note += progress.line() + "\n"
+    body = out.decode("utf-8", errors="replace")
+    if code is None:
+        # пометка в конце: при tail=True хвост в 4000 символов её не отрежет (D69)
+        text = body.rstrip("\n") + "\n" + note
+        return code, text[-TAIL_CHARS:] if tail else text
+    return code, (note + body)[-TAIL_CHARS:] if tail else note + body
 
 
 TEST_PATH = re.compile(
@@ -509,6 +670,24 @@ LOOP_HINT = (
 )
 
 
+def timeout_verdict(command: str, timeout: int, note: re.Match | None, hook: bool, has_hook_set: bool) -> str:
+    """Итог команды, убитой по времени (D69). Красных нет — прямо: тесты не падали, код чинить не надо."""
+    reached = f"дошла до {note.group(1)}%" if note else "доля пройденного неизвестна (вывод не похож на pytest)"
+    if note and int(note.group(2)):
+        return (f"ГЕЙТ НЕ ПРОЙДЕН: команда не уложилась в {timeout} с ({reached}) и в дошедшей части уже {note.group(2)} красных — "
+                f"разбери упавшие (`pytest -q --lf`), потом полный прогон: {command}")
+    text = (f"ГЕЙТ НЕ ЗАВЕРШЁН ПО ВРЕМЕНИ (не провал тестов): команда не уложилась в {timeout} с, {reached}; красных тестов в "
+            f"дошедшей части нет. Это нагрузка на ПК или объём набора — код чинить не нужно, тесты не падали: {command}\n"
+            "Самые медленные тесты (после обрыва вывода о них нет): запусти вручную в тишине "
+            "`<команда> --durations=15`.")
+    if hook and not has_hook_set:
+        text += ("\nХук гоняет полный набор — настрой быстрый: в [gate] project.toml `hook_commands = [\"<команда> "
+                 "-m 'not slow and not timing' --maxfail=5\"]` (маркеры подставь свои) или `hook_scope = \"changed\"` (только тесты, связанные "
+                 "с правками рабочего дерева) и `hook_timeout_seconds`; "
+                 "полный набор останется для ручного гейта и приёмки (D51, D69).")
+    return text
+
+
 def run_gate(project: Path, allow_no_tests: bool = False, record: dict | None = None, hook: bool = False) -> tuple[bool, str]:
     """Выполняет команды по очереди, останавливаясь на первой неудачной; затем сверяет тесты с базой этапа.
 
@@ -523,6 +702,15 @@ def run_gate(project: Path, allow_no_tests: bool = False, record: dict | None = 
         config = {**config, "commands": config["hook_commands"], "timeout": config["hook_timeout"]}
     record = {} if record is None else record
     record.update(commands=[], flaky=[], tamper=[])
+    scoped = False
+    if hook and not config.get("hook_commands") and config.get("hook_scope") == "changed":
+        tests = related_tests(project, tuple(config["hook_ignore"]))
+        if tests is not None:
+            # D69: хук гоняет только тесты, связанные с правками рабочего дерева; полный набор — ручной гейт и приёмка
+            scoped, record["scope"] = True, tests
+            config = {**config, "commands": scoped_commands(config["commands"], tests), "timeout": config["hook_timeout"]}
+            if not config["commands"]:
+                return True, "связанных с правками тестов нет — хук ничего не запускал (hook_scope = \"changed\", D69)"
     lines, outputs, flaky = [], {}, record["flaky"]
 
     def timed(command: str, retry: bool = False) -> tuple[int | None, str]:
@@ -548,10 +736,17 @@ def run_gate(project: Path, allow_no_tests: bool = False, record: dict | None = 
                 flaky += tests
                 lines.append(f"нестабильные: {', '.join(tests)} — упали и прошли при повторе")
                 continue
+        if code is None:
+            record["timeout"] = True
+            note = PROGRESS_NOTE.search(tail)
+            record["progress"] = int(note.group(1)) if note else None
+            record["red"] = int(note.group(2)) if note else None
+            lines.append(timeout_verdict(command, config["timeout"], note, hook, bool(config.get("hook_commands"))))
+            return False, "\n".join(lines)
         if code != 0:
             lines.append(f"ГЕЙТ НЕ ПРОЙДЕН: команда завершилась с ошибкой: {command}")
             return False, "\n".join(lines)
-    if config["commands"]:
+    if config["commands"] and not scoped:  # сверка с базой этапа — по полному набору, не по выборке хука
         problems, notes = check_tests_kept(project, config["commands"], config["timeout"], outputs)
         lines += notes
         record["tamper"] = problems
@@ -605,16 +800,22 @@ GREEN_TTL_SECONDS = 6 * 3600
 SERVICE_PREFIXES = (".autopilot/", ".autopilot-kit/", ".claude/", ".agents/", ".codex/")
 
 
-def tree_fingerprint(project: Path) -> str | None:
+def _ignored(path: str, patterns: tuple[str, ...]) -> bool:
+    name = path.rsplit("/", 1)[-1].lower()
+    return any(fnmatch.fnmatch(path.lower() if "/" in pat else name, pat.lower()) for pat in patterns)
+
+
+def tree_fingerprint(project: Path, ignore: tuple[str, ...] = ()) -> str | None:
     """Отпечаток проверяемого состояния проекта (D51): коммитнутое дерево и изменения рабочей копии без служебных папок
-    программы/kit, конфигурация гейта и идущий этап. None — не git или git не ответил (пропускать гейт нельзя)."""
+    программы/kit, конфигурация гейта и идущий этап. ignore — маски файлов, правка которых отпечаток не меняет (D69: документация). None — не git или git не ответил (пропускать гейт нельзя)."""
     tree = _git(project, "ls-tree", "-r", "-z", "HEAD")
     status = _git(project, "status", "--porcelain=v1", "-z", "-uall")
     if tree is None or status is None:
         return None
     digest = hashlib.sha256()
     for record in tree.split("\0"):
-        if record and not record.split("\t", 1)[-1].startswith(SERVICE_PREFIXES):
+        path_in_tree = record.split("\t", 1)[-1]
+        if record and not path_in_tree.startswith(SERVICE_PREFIXES) and not _ignored(path_in_tree, ignore):
             digest.update(record.encode("utf-8", "replace") + b"\0")
     items, index = status.split("\0"), 0
     while index < len(items):
@@ -624,7 +825,7 @@ def tree_fingerprint(project: Path) -> str | None:
         code, path = entry[:2], entry[3:]
         if code[0] in "RC":
             index += 1  # у переименования следом идёт прежний путь
-        if path.startswith(SERVICE_PREFIXES):
+        if path.startswith(SERVICE_PREFIXES) or _ignored(path, ignore):
             continue
         digest.update(f"{code} {path}\0".encode("utf-8", "replace"))
         try:
@@ -665,6 +866,164 @@ def mark_green(project: Path, fingerprint: str | None) -> None:
         _save_state(project, state)
     except OSError:
         pass
+
+
+def full_green_unchanged(project: Path, fingerprint: str | None, allow_no_tests: bool = False) -> str | None:
+    """Время прошлого зелёного ПОЛНОГО гейта на том же состоянии дерева (T30.1) или None.
+
+    Полный набор гоняют подряд исполнитель, сессия этапа и `program.py check` — на одном и том же коде. Повтор
+    пропускается, если отпечаток дерева тот же и зелёному прогону не больше GREEN_TTL_SECONDS. Прогон, прошедший
+    только с --allow-no-tests, строгому запуску не засчитывается. AUTOPILOT_KIT_GATE_ALWAYS=1 и --force отключают."""
+    if not fingerprint or os.environ.get("AUTOPILOT_KIT_GATE_ALWAYS"):
+        return None
+    green = _load_state(project).get("greenFull")
+    if not isinstance(green, dict) or green.get("fingerprint") != fingerprint:
+        return None
+    if green.get("allowNoTests") and not allow_no_tests:
+        return None
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(green["at"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None
+    return green["at"] if 0 <= age <= GREEN_TTL_SECONDS else None
+
+
+def mark_full_green(project: Path, fingerprint: str | None, allow_no_tests: bool = False) -> None:
+    if not fingerprint:
+        return
+    state = _load_state(project)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    state["greenFull"] = {"fingerprint": fingerprint, "at": stamp, "allowNoTests": bool(allow_no_tests)}
+    state["green"] = {"fingerprint": fingerprint, "at": stamp}  # полный набор покрывает и быстрый набор хука
+    try:
+        _save_state(project, state)
+    except OSError:
+        pass
+
+
+GATE_QUEUE_WAIT_SECONDS = 1200  # дольше не ждём: лучше запустить рядом, чем стоять
+
+
+def machine_gate_lock(wait: float = GATE_QUEUE_WAIT_SECONDS, out=print):
+    """Очередь полных гейтов на машине (T30.1): два набора разных программ одновременно замедляют друг друга до
+    таймаутов. Возвращает открытый файл-замок (держать до конца прогона) или None — не дождались или замок недоступен,
+    тогда гейт идёт без очереди. Замок — блокировка ОС: снимается сама при любом завершении процесса."""
+    if os.environ.get("AUTOPILOT_KIT_GATE_NO_QUEUE"):
+        return None
+    home = Path(os.environ.get("AUTOPILOT_KIT_HOME") or Path.home())
+    path = home / ".autopilot-kit" / "gate.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+b")
+    except OSError:
+        return None
+
+    def try_lock() -> bool:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    deadline = time.monotonic() + wait
+    announced = False
+    while not try_lock():
+        if not announced:
+            out("Гейт ждёт очереди: на машине идёт полный гейт другого проекта (T30.1)…", flush=True)
+            announced = True
+        if time.monotonic() >= deadline:
+            handle.close()
+            out("Очередь не освободилась — гейт запускается рядом.", flush=True)
+            return None
+        time.sleep(2)
+    return handle
+
+
+TIMEOUT_TTL_SECONDS = 3600
+
+
+def timeout_unchanged(project: Path, fingerprint: str | None) -> bool:
+    """Прошлый гейт в хуке упал только по времени (красных не было) на том же состоянии не позже часа назад (D69):
+    повторять тот же долгий прогон из-за правки документации бессмысленно."""
+    if not fingerprint or os.environ.get("AUTOPILOT_KIT_GATE_ALWAYS"):
+        return False
+    mark = _load_state(project).get("timeout")
+    if not isinstance(mark, dict) or mark.get("fingerprint") != fingerprint:
+        return False
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(mark["at"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return False
+    return 0 <= age <= TIMEOUT_TTL_SECONDS
+
+
+def mark_timeout(project: Path, fingerprint: str | None) -> None:
+    if not fingerprint:
+        return
+    state = _load_state(project)
+    state["timeout"] = {"fingerprint": fingerprint, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    try:
+        _save_state(project, state)
+    except OSError:
+        pass
+
+
+PYTEST_PROCESS = re.compile(r"(?:-m\s+pytest\b|[\\/]pytest(?:\.exe)?\b|^\s*\d*\s*pytest\b)", re.I)
+
+
+def foreign_pytest_running() -> int:
+    """Сколько посторонних процессов pytest сейчас идёт на машине (D69: рядом работает другая сессия или фоновый прогон).
+    Дёшево (~1 с), любая ошибка — 0: хук тогда ведёт себя как раньше."""
+    try:
+        if os.name == "nt":
+            command = ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                       "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+                       "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"]
+        else:
+            command = ["ps", "-eo", "pid=,args="]
+        out = subprocess.run(command, capture_output=True, timeout=15).stdout.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    me = str(os.getpid())
+    return sum(1 for line in out.splitlines()
+               if PYTEST_PROCESS.search(line) and line.split(None, 1)[:1] != [me])
+
+
+def busy_skip(project: Path, host: str) -> bool:
+    """Хук без быстрого набора не запускает полный pytest, пока идёт чужой (D69). С быстрым набором — идёт он."""
+    if os.environ.get("AUTOPILOT_KIT_GATE_ALWAYS") or os.environ.get("AUTOPILOT_KIT_BUSY_CHECK") == "0":
+        return False
+    try:
+        config = load_config(project)
+    except (ValueError, OSError, tomllib.TOMLDecodeError):
+        return False
+    if not config or config.get("hook_commands") or not any(is_pytest(c) for c in config["commands"]):
+        return False
+    busy = foreign_pytest_running()
+    if not busy:
+        return False
+    log_run(project, "hook", host, "skip-busy", {"pytest_processes": busy})
+    print(f"Гейт не запускается: на машине уже идёт pytest ({busy} проц.) — полный набор в хуке сорвал бы чужой замер и свой "
+          "срок (D69). Это не провал: быстрый набор — `hook_commands` в project.toml, вручную — `gate.py`.", file=sys.stderr)
+    return True
+
+
+def timeout_only(record: dict) -> bool:
+    """Гейт в хуке не дошёл до конца по времени, красных тестов в дошедшей части нет (D69) — это не провал."""
+    return bool(record.get("timeout")) and not record.get("red")
+
+
+def release_on_timeout(project: Path, host: str, record: dict, report: str, fingerprint: str | None) -> None:
+    """Таймаут без красных: запись `gate-timeout`, отпечаток запоминается, агента к починке кода не возвращаем (D69)."""
+    mark_timeout(project, fingerprint)
+    log_run(project, "hook", host, "gate-timeout", record)
+    print(report, file=sys.stderr)
 
 
 PROGRAM_CHAT_MARKERS = ("<command-name>/autopilot-program", '<scheduled-task name="autopilot-program-watchdog"')
@@ -855,11 +1214,31 @@ def hook_claude_stop(project: Path, event: dict, host: str = "claude") -> int:
         log_run(project, "hook", host, "skip-waiting", {"waiting": waiting})
         print(f"Гейт не проверяется: Autopilot ждёт владельца ({waiting}).", file=sys.stderr)
         return 0
-    fingerprint = tree_fingerprint(project) if (project / ".autopilot-kit" / "project.toml").is_file() else None
+    if control_policy(project) == "thin" and autopilot_run_active(project):
+        # D65: в тонком режиме проверки и сдача — внутри прогона ядра (как у Antigravity, D64); гейт идёт при сдаче этапа
+        log_run(project, "hook", host, "skip-run", {"control": "thin"})
+        print("Гейт не запускается: идёт прогон Autopilot, проект в тонком режиме (`control = \"thin\"`, D65) — "
+              "проверки делает сам прогон, гейт пройдёт при сдаче этапа; вручную — `gate.py`.", file=sys.stderr)
+        return 0
+    flying = autopilot_in_flight(project)
+    if flying:
+        log_run(project, "hook", host, "skip-in-flight", {"tickets": flying})
+        print(f"Гейт не запускается: таски в работе ({', '.join(flying)}) — проверка пройдёт при их сдаче (D61); "
+              "вручную — `gate.py`.", file=sys.stderr)
+        return 0
+    ignore = hook_ignore(project)
+    fingerprint = tree_fingerprint(project, ignore) if (project / ".autopilot-kit" / "project.toml").is_file() else None
     if green_unchanged(project, fingerprint):
         log_run(project, "hook", host, "skip-unchanged")
-        print("Гейт не запускается: проект не менялся с прошлого зелёного гейта (D51); "
+        print("Гейт не запускается: код и тесты не менялись с прошлого зелёного гейта (правки документации не в счёт, D51/D69); "
               "принудительно — `gate.py` вручную или AUTOPILOT_KIT_GATE_ALWAYS=1.", file=sys.stderr)
+        return 0
+    if timeout_unchanged(project, fingerprint):
+        log_run(project, "hook", host, "skip-timeout-unchanged")
+        print("Гейт не запускается: прошлый прогон не уложился по времени (красных не было), а код и тесты с тех пор не менялись "
+              "(D69). Освободи машину и запусти `gate.py` вручную.", file=sys.stderr)
+        return 0
+    if busy_skip(project, host):
         return 0
     record: dict = {}
     ok, report = run_gate(project, allow_no_tests=True, record=record, hook=True)
@@ -870,9 +1249,12 @@ def hook_claude_stop(project: Path, event: dict, host: str = "claude") -> int:
         if state_path(project).exists():
             _write_state(project, 0)
         if "commands" in record and fingerprint:  # отпечаток после прогона: файлы, которые создали сами тесты, не считаются правкой
-            mark_green(project, tree_fingerprint(project))
+            mark_green(project, tree_fingerprint(project, ignore))
         log_run(project, "hook", host, _passed(record), record)
         print(report, file=sys.stderr)
+        return 0
+    if timeout_only(record):
+        release_on_timeout(project, host, record, report, fingerprint)
         return 0
     active = bool(event.get("stop_hook_active"))
     failures = (_read_state(project) if active else 0) + 1
@@ -897,17 +1279,31 @@ def _agy_answer(decision: str, reason: str = "") -> int:
 
 
 def hook_agy_stop(project: Path, event: dict) -> int:
-    """Хук Stop Antigravity. В протоколе нет признака «уже продолжали», поэтому провалы считаются по беседе."""
+    """Хук Stop Antigravity. Провалы считаются по беседе: `continuationActive` App 2.32.1 присылает `false` даже на
+    продолжении, которое запросил этот же хук (живой замер 15.11.2026, D64), поэтому на него не опираемся.
+
+    Хуки Antigravity срабатывают и в каждом субагенте (исполнитель, ревьюеры), поэтому пока идёт прогон Autopilot,
+    гейт не блокирует: проверки тасков, слепую приёмку и сдачу делает сам Autopilot, а после сдачи (finishedAt)
+    гейт проверяет главный чат как обычно (D64)."""
     conversation = str(event.get("conversationId") or "")
     if event.get("fullyIdle") is False:
         return _agy_answer("allow", "Гейт не проверяется: ещё идут фоновые задачи.")
     if event.get("error") or event.get("terminationReason") == "error":
         return _agy_answer("allow", "Гейт не проверяется: ход завершился ошибкой.")
+    if event.get("terminationReason") == "max_steps_exceeded":
+        log_run(project, "hook", "agy", "skip-max-steps")
+        return _agy_answer("allow", "Гейт не проверяется: агент исчерпал лимит шагов. Проверь гейт вручную.")
     waiting = autopilot_waiting(project)
     if waiting:
         log_run(project, "hook", "agy", "skip-waiting", {"waiting": waiting})
         print(f"Гейт не проверяется: Autopilot ждёт владельца ({waiting}).", file=sys.stderr)
         return _agy_answer("allow", f"Autopilot ждёт владельца ({waiting}).")
+    if autopilot_run_active(project):
+        log_run(project, "hook", "agy", "skip-run")
+        print("Гейт не проверяется: идёт прогон Autopilot (его проверки и сдача — внутри прогона).", file=sys.stderr)
+        return _agy_answer("allow", "Идёт прогон Autopilot: гейт проверит сдачу.")
+    if busy_skip(project, "agy"):
+        return _agy_answer("allow", "На машине уже идёт pytest: полный набор в хуке не запускался (не провал).")
     record: dict = {}
     ok, report = run_gate(project, allow_no_tests=True, record=record, hook=True)
     if ok:
@@ -915,6 +1311,9 @@ def hook_agy_stop(project: Path, event: dict) -> int:
             _write_state(project, 0, conversation)
         log_run(project, "hook", "agy", _passed(record), record)
         print(report, file=sys.stderr)
+        return _agy_answer("allow", report)
+    if timeout_only(record):
+        release_on_timeout(project, "agy", record, report, None)
         return _agy_answer("allow", report)
     failures = _read_state(project, conversation) + 1
     if failures >= LOOP_LIMIT:
@@ -954,6 +1353,10 @@ def main(argv: list[str] | None = None) -> int:
         help="pytest-код 5 (не собрано ни одного теста) не считать провалом — для документных прогонов (T21.1, как в хуке по D14)",
     )
     parser.add_argument(
+        "--force", action="store_true",
+        help="запустить полный набор, даже если проект не менялся с прошлого зелёного полного гейта (T30.1)",
+    )
+    parser.add_argument(
         "--project", type=Path, default=None,
         help="каталог проекта (по умолчанию ближайший вверх от текущего, где есть .autopilot-kit/project.toml)",
     )
@@ -972,14 +1375,30 @@ def main(argv: list[str] | None = None) -> int:
     else:
         # T21.2: ручной прогон пишет привод тем же определением — на общем диске двух машин
         # report --metrics различает статистику по host, а не гадает по времени
-        host = pinned_drive(project) or drive_of()
+        live = drive_of()  # живой признак Codex/Antigravity сильнее фиксации: фиксация различает только приводы Claude (D66)
+        host = live if live in ("codex", "agy") else (pinned_drive(project) or live)
     record: dict = {}
     try:
         if args.hook in ("claude-stop", "codex-stop"):
             return hook_claude_stop(project, event, host)
         if args.hook == "agy-stop":
             return hook_agy_stop(project, event)
-        ok, report = run_gate(project, allow_no_tests=args.allow_no_tests, record=record)
+        configured = (project / ".autopilot-kit" / "project.toml").is_file()
+        fingerprint = tree_fingerprint(project) if configured else None
+        seen = None if args.force else full_green_unchanged(project, fingerprint, args.allow_no_tests)
+        if seen:
+            log_run(project, "manual", host, "skip-unchanged", {"greenAt": seen})
+            print(f"ГЕЙТ ПРОЙДЕН — повторно не запускался: проект не менялся с зелёного полного гейта {seen} (T30.1). "
+                  "Принудительно — `gate.py --force`.")
+            return 0
+        lock = machine_gate_lock() if configured else None
+        try:
+            ok, report = run_gate(project, allow_no_tests=args.allow_no_tests, record=record)
+        finally:
+            if lock is not None:
+                lock.close()
+        if ok and "commands" in record and fingerprint:
+            mark_full_green(project, tree_fingerprint(project), args.allow_no_tests)  # после прогона: файлы тестов не правка
     except ValueError as error:  # битый project.toml: не блокируем хук, но и не говорим «пройден»
         log_run(project, "hook" if args.hook else "manual", host, "config-error", {"error": str(error)})
         print(f"Ошибка настройки гейта: {error}", file=sys.stderr)
