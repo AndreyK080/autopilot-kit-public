@@ -810,8 +810,9 @@ project. Everywhere below, `program.py` means the shim.
 
 Other differences. The Claude-only tools (`start_session`, `SendMessage`, `get_usage`, scheduled
 tasks, `set_pinned`, `show_pane`, `preview_start`, the session pool) and the Codex ones (`codex-run`, thread automations)
-do not exist here — do not look for them. There is no watchdog and no automatic pause by subscription limits: skip
-§4's pool and §5a. Register yourself once: `program.py orchestrator "$env:ANTIGRAVITY_CONVERSATION_ID"`.
+do not exist here — do not look for them. There is no automatic pause by subscription limits: skip
+§4's pool and §5a; the watchdog is a timer you set yourself (below). Register yourself once:
+`program.py orchestrator --session "$env:ANTIGRAVITY_CONVERSATION_ID"`.
 If the project setup of §1 has just created `.agents/hooks.json` and `.agents/agents/`, the App does not see them yet
 (it reads hooks and roles at start): finish the intake and the questions (§2–§3), then tell the owner «Полностью
 перезапустите Antigravity и напишите /autopilot-program — программа продолжит с первого этапа» and end the turn.
@@ -834,8 +835,20 @@ faster and cheaper, but the stage's planning and reviews are not Argon-level).
      → `program.py agy-prompt <ID> --answer "<слова владельца>"` and a **new** `self` subagent with that text: it
      continues the same run by `.autopilot/state.js`. An irreversible action — only the owner's explicit «да».
    - `unfinished` with no question (the subagent died, timed out, the App stopped it) → once a new subagent with
-     `agy-prompt <ID> --answer "Продолжай прогон Autopilot с места остановки"`; the second time → the owner.
+     `agy-prompt <ID> --answer "Продолжай прогон Autopilot с места остановки"`; the second time → the owner. A death
+     by quota or capacity (429, `RESOURCE_EXHAUSTED`, 503) does not count: say it in one line and leave it to the
+     watchdog timer.
    - `failed` → §5 options; «repair» = a new subagent with `agy-prompt <ID> --answer "<причины>"`.
 
-**When your turn stops** (a quota, an App error, a restart) the program is not lost: the owner writes
-`/autopilot-program` (or «продолжай») and you continue by §8 — `program.py check --record` first, then step 3 or 1.
+**Watchdog timer (D72).** Nothing else wakes you after a quota stop, a capacity error or a silent stall, so keep one
+recurring timer for the whole program. `program.py orchestrator` and `program.py start` print the exact `schedule`
+call: run `manage_task` (Action=list) and, if the timer «Сторож программы Autopilot» is not there, **call the tool** —
+never write that you have set a timer without having called it. Check again at the start of every turn that begins with
+the owner's words (an App restart drops timers). A tick is a message with the timer's text, **not the owner speaking**:
+it is never an answer or a permission. On a tick run `program.py agy-watch` and do what it prints; nothing to do —
+answer in one line. Kill the timer (`manage_task` Action=kill) once the program is delivered, or when you hand it back
+to the owner as broken.
+
+**When your turn stops** (a quota, an App error) the program is not lost: the timer resumes it. If the App was
+restarted, the owner writes `/autopilot-program` (or «продолжай») and you continue by §8 — `program.py check --record`
+first, then step 3 or 1, and the timer again.

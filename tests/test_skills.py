@@ -234,6 +234,7 @@ def test_program_skill_has_antigravity_section():
     text = (commands.KIT_ROOT / "skills" / "autopilot-program" / "SKILL.md").read_text(encoding="utf-8")
     section = text[text.index("## 10. Antigravity"):]
     for phrase in ("ANTIGRAVITY_CONVERSATION_ID", "program.py agy-prompt <ID>", "TypeName = self", "verbatim",
-                   "--answer", "check --record", "skip\n§4's pool and §5a", "go to §10"[:0]):
+                   "--answer", "check --record", "skip\n§4's pool and §5a",
+                   "orchestrator --session", "**Watchdog timer (D72).**", "program.py agy-watch", "manage_task"):
         assert phrase in section, phrase
     assert "go to §10" in text

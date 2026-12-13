@@ -1,9 +1,6 @@
-# Приводы: Claude (подписка), Codex, Claude Desktop Gate, Antigravity
+# Приводы: Claude (подписка), Codex, Claude Desktop Gate, OMP, Antigravity
 
-**Одна ветка `main`, одно ядро.** Основные приводы — три (описаны ниже); четвёртый, Google Antigravity, добавлен в ноябре 2026
-и описан в отдельном файле [ANTIGRAVITY.md](ANTIGRAVITY.md). Ветки под приложения не делаются: привод — это режим одного и того же кода,
-он выбирается профилем и окружением (решения D24, D48, D49, D53). Любое исправление ядра, гейта или оркестратора попадает
-сразу во все три.
+**Одна ветка `main`, одно ядро.** Основные приводы программ — четыре (`claude`, `codex`, `claude-gate`, `omp`); также поддерживается Google Antigravity (добавлен в ноябре 2026 и описан в отдельном файле [ANTIGRAVITY.md](ANTIGRAVITY.md)). Ветки под приложения не делаются: привод — это режим одного и того же кода, он выбирается профилем и окружением (решения D24, D48, D49, D53, D71). Любое исправление ядра, гейта или оркестратора попадает сразу во все приводы.
 
 ```
 оригинальный Autopilot (github.com/nick-vels/skills, версия закреплена в kit/data/upstream.pin, без изменений)
@@ -13,8 +10,9 @@ autopilot-kit (этот репозиторий, ветка main): роли с м
         │
         ├── привод «claude»       Claude Desktop / Claude Code по подписке Anthropic (Opus, Sonnet, Haiku)
         ├── привод «codex»        Codex по подписке ChatGPT (модели OpenAI)
-        └── привод «claude-gate»  Claude Desktop 3p: то же приложение, но трафик идёт через гейтвей организации,
-                                  модели не Anthropic
+        ├── привод «claude-gate»  Claude Desktop 3p: то же приложение, но трафик идёт через гейтвей организации,
+        │                         модели не Anthropic
+        └── привод «omp»          OMP CLI (oh-my-pi): локальная модель через Strata (D71), memory.backend = "off"
 ```
 
 Работает в режиме «или-или»: проект ведёт одно приложение за раз, и тот привод, в котором он начат, делает всё. Сменить приложение
@@ -22,34 +20,35 @@ autopilot-kit (этот репозиторий, ветка main): роли с м
 
 ## Что общее, а что своё
 
-| | `claude` | `codex` | `claude-gate` |
-|---|---|---|---|
-| Приложение | Claude Desktop / Claude Code | Codex (приложение или CLI) | Claude Desktop 3p (`CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p`) |
-| Откуда модели | подписка Anthropic | подписка ChatGPT | гейтвей организации (в `~/.claude/settings.json`: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`) |
-| Уровни моделей | сильная `opus`, средняя `sonnet`, быстрая `haiku` | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna` (таблица `kit/data/models.json`) | псевдонимы те же, но гейтвей сам отображает их в свои модели; пресет `desktop-gate` |
-| Где лежат навыки | `~/.claude/skills` | `~/.agents/skills` | `~/.claude/skills` |
-| Как задаются модели ролей | файлы агентов `~/.claude/agents/autopilot-*.md` | поля `model` и `reasoning_effort` в `spawn_agent` из `~/.autopilot-kit/resolved.json` (агентских файлов нет) | как в `claude` |
-| Как вызываются навыки | `/autopilot`, `/autopilot-roles`, `/autopilot-program` | `$autopilot`, `$autopilot-roles`, `$autopilot-program` (или «Используй навык …») | как в `claude` |
-| Гейт «готово» | хук Stop в `.claude/settings.json` → `gate.py --hook claude-stop` | хук Stop в `.codex/hooks.json` → `gate.py --hook codex-stop` + правило в `AGENTS.md` | как в `claude`, путь хука в форме `$HOME/...` |
-| Этапы программы | новая сессия приложения на этап | фоновый `codex exec` (`program.py codex-run`) | как в `claude` |
-| Лимиты | `get_usage`: паузы и продолжение после сброса | `rate_limits` из `~/.codex/sessions` | не применяются (`plan.status = not_applicable`): пауз по лимитам нет |
-| Дашборд | панель рядом с чатом | ссылка на страницу в браузере | как в `claude` |
-| Зрелость | работает, используется в проектах | написано, тесты зелёные, **живая проверка не пройдена** (спайк T15.0) | первый срез проверен живьём 07.11.2026, часть пунктов после правок ждёт перепроверки |
+| | `claude` | `codex` | `claude-gate` | `omp` |
+|---|---|---|---|---|
+| Приложение | Claude Desktop / Claude Code | Codex (приложение или CLI) | Claude Desktop 3p (`CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p`) | OMP CLI (`omp --mode rpc`, `AUTOPILOT_DRIVE=omp`) |
+| Откуда модели | подписка Anthropic | подписка ChatGPT | гейтвей организации (в `~/.claude/settings.json`: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`) | локальная Strata (`strata/qwen3.8-flash-next-iq3_s`, без API-ключа, D71) |
+| Уровни моделей | сильная `opus`, средняя `sonnet`, быстрая `haiku` | `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-luna` (таблица `kit/data/models.json`) | псевдонимы те же, но гейтвей сам отображает их в свои модели; пресет `desktop-gate` | единая модель `strata/qwen3.8-flash-next-iq3_s` (`model: "@default"`), усилия `minimal…high` |
+| Где лежат навыки | `~/.claude/skills` | `~/.agents/skills` | `~/.claude/skills` | `<omp_agent_dir>/skills` (профиль `autopilot`) |
+| Как задаются модели ролей | файлы агентов `~/.claude/agents/autopilot-*.md` | поля `model` и `reasoning_effort` в `spawn_agent` из `~/.autopilot-kit/resolved.json` (агентских файлов нет) | как в `claude` | файлы ролей `<omp_agent_dir>/agents/autopilot-*.md` и `.omp/agents/` в проекте |
+| Как вызываются навыки | `/autopilot`, `/autopilot-roles`, `/autopilot-program` | `$autopilot`, `$autopilot-roles`, `$autopilot-program` (или «Используй навык …») | как в `claude` | `/skill:autopilot`, `/skill:autopilot-stage`, мост `/skill:autopilot-omp` |
+| Гейт «готово» | хук Stop в `.claude/settings.json` → `gate.py --hook claude-stop` | хук Stop в `.codex/hooks.json` → `gate.py --hook codex-stop` + правило в `AGENTS.md` | как в `claude`, путь хука в форме `$HOME/...` | расширение `omp-gate/index.ts` → `omp_gate_bridge.py` → `gate.py --hook omp-stop` + правило G4 в `AGENTS.md` |
+| Этапы программы | новая сессия приложения на этап | фоновый `codex exec` (`program.py codex-run`) | как в `claude` | detached `_omp-supervisor` + `omp --mode rpc` (`program.py omp-run`) |
+| Лимиты | `get_usage`: паузы и продолжение после сброса | `rate_limits` из `~/.codex/sessions` | не применяются (`plan.status = not_applicable`): пауз по лимитам нет | не применяются (`limits = not_applicable`): пауз по лимитам нет |
+| Дашборд | панель рядом с чатом | ссылка на страницу в браузере | как в `claude` | ссылка и страница `127.0.0.1` из `program.py` |
+| Зрелость | работает, используется в проектах | написано, тесты зелёные, **живая проверка не пройдена** (спайк T15.0) | работает: проверен живым пилотным проектом (ноябрь 2026); часть пунктов после правок D49 ждёт перепроверки | реализован в kit по D71, проверен на фиктивном `omp` и юнит-тестах |
 
-Одинаково у всех трёх: оригинальный Autopilot, `gate.py`, `program.py`, `program.json`, план программы, пульт `kit dashboard`,
-навыки `autopilot-roles`, `autopilot-setup`, `autopilot-init`, `autopilot-program`, шаблоны проекта. Построчное сравнение
+Одинаково у всех приводов: оригинальный Autopilot, `gate.py`, `program.py`, `program.json`, план программы, пульт `kit dashboard`,
+навыки `autopilot-roles`, `autopilot-init`, `autopilot-program`, шаблоны проекта. Построчное сравнение
 возможностей — [PARITY.md](PARITY.md).
 
 ## Как определяется привод
 
-Навык `autopilot-roles` проверяет по порядку и останавливается на первом совпадении:
+Навык `autopilot-roles` и модули `kit` проверяют по порядку и останавливаются на первом совпадении:
 
-1. `drive = "claude" | "claude-gate" | "codex"` в `.autopilot-kit/project.toml` проекта или `~/.autopilot-kit/profile.toml` — явная
-   фиксация владельца (сильнее всего; ключ должен стоять до всех `[таблиц]` файла, `kit doctor` предупредит, если нет);
-2. `CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p` → `claude-gate`;
-3. `CLAUDECODE` задана → `claude`;
-4. `CODEX_THREAD_ID` задана → `codex`;
-5. иначе навык останавливается и спрашивает владельца.
+1. `AUTOPILOT_DRIVE=omp` → `omp` (в сессиях этапов OMP выставляется до запуска);
+2. `drive = "claude" | "claude-gate" | "codex" | "omp"` в `.autopilot-kit/project.toml` проекта или `~/.autopilot-kit/profile.toml` — явная
+   фиксация владельца (ключ должен стоять до всех `[таблиц]` файла, `kit doctor` предупредит, если нет);
+3. `CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p` → `claude-gate`;
+4. `CLAUDECODE` задана → `claude`;
+5. `CODEX_THREAD_ID` задана → `codex`;
+6. иначе навык останавливается и спрашивает владельца.
 
 Гейт (`gate.py drive_of`) дополнительно узнаёт Antigravity по `ANTIGRAVITY_CONVERSATION_ID` и пишет хост `agy` (D64);
 это не привод программы, а хук Stop в `.agents/hooks.json`, роли — в `.agents/agents/`. Как настроить проект — [ANTIGRAVITY.md](ANTIGRAVITY.md).
@@ -59,7 +58,7 @@ autopilot-kit (этот репозиторий, ветка main): роли с м
 Если окружение неоднозначно, зафиксируйте привод:
 
 ```powershell
-python -m kit profile set --drive claude        # или codex, или claude-gate
+python -m kit profile set --drive claude        # или codex, claude-gate, omp
 ```
 
 Привод пишется в `.autopilot-kit/last_host`, в журнал гейта (`host`) и в идентичность оркестратора.
@@ -166,6 +165,28 @@ python -m kit profile set --drive claude-gate         # явная фиксац�
 (07.11.2026). После правки D49 ещё перепроверяются: суженный признак окружения, `get_usage`-подтверждение, сторож в профиле гейтвея,
 доставка `wrap_up` владельцу.
 
+## Привод 4. OMP (локальная модель через Strata, D71)
+
+**Что это:** CLI-агент OMP (`oh-my-pi`), работающий с локальной моделью `strata/qwen3.8-flash-next-iq3_s` по SSH-туннелю на `127.0.0.1:18090` без API-ключей и без внешней памяти (`memory.backend: "off"`, решение D71).
+
+**Установка стенда (изолированно от продовых каталогов):**
+
+```powershell
+python -m kit install --vendor omp --home <KIT_HOME> --omp-agent-dir <профиль autopilot/agent>
+AUTOPILOT_KIT_HOME=<KIT_HOME> python -m kit doctor
+AUTOPILOT_KIT_HOME=<KIT_HOME> python -m kit status
+```
+
+Установщик `--vendor omp` кладёт скрипты (`gate.py`, `program.py`, `omp_gate_bridge.py`), `models.json`, `resolved.json` и `upstream.lock.json` в `<KIT_HOME>/.autopilot-kit/`, а навыки (`autopilot`, `autopilot-stage`, `autopilot-init`, `autopilot-program`, `autopilot-roles`, `autopilot-omp`), роли `autopilot-*.md` и расширение `omp-gate/index.ts` — в `<omp_agent_dir>/`, не создавая и не меняя `.claude`, `.gemini`, `.agents` и `.codex`.
+
+**Работа над проектом:**
+
+1. Инициализация шаблона: `python -m kit project init --template omp --path <проект>` создаёт `AGENTS.md`, `.autopilot-kit/project.toml` (`drive = "omp"`), `.omp/agents/autopilot-*.md`, `.omp/extensions/omp-gate/index.ts` и `.omp/skills/autopilot-omp/SKILL.md`.
+2. Этапы программы запускает оркестратор через `program.py omp-run <ID>`, опрашивает через `omp-status [<ID>]`, передаёт ответы владельца через `omp-answer <ID> <текст>` и отменяет через `omp-cancel <ID>`.
+3. Субагенты в OMP запускаются последовательно инструментом `task`; так как `session_stop` не срабатывает внутри `task`, правило G4 в `AGENTS.md` и ролях обязывает субагента и диспетчера вызывать `python .autopilot-kit/gate.py` явно.
+
+**Чек-лист приёмки привода:** `omp --version`, `memory.backend: "off"` в профиле `autopilot`, загруженное расширение `omp-gate`, живой гейт (`--hook omp-stop`, `LOOP_LIMIT`), зелёные тесты в изоляции (`AUTOPILOT_KIT_HOME` + фиктивный `omp`).
+
 ---
 
 ## Установка силами другой LLM (Codex, Claude или любой агент)
@@ -173,7 +194,7 @@ python -m kit profile set --drive claude-gate         # явная фиксац�
 Репозиторий рассчитан на то, что установку может выполнить сам агент по этой инструкции. Человеку достаточно открыть агента в
 папке клона и вставить запрос:
 
-> Прочитай `docs/DRIVES.md` и `AGENTS.md` в этом репозитории. Мой привод: **<claude | codex | claude-gate>**. Установи kit по разделу
+> Прочитай `docs/DRIVES.md` и `AGENTS.md` в этом репозитории. Мой привод: **<claude | codex | claude-gate | omp>**. Установи kit по разделу
 > «Протокол для агента», проверь `python -m kit doctor`, зафиксируй привод и доложи результат. Не задавай API-ключи, не меняй
 > файлы оригинального Autopilot, ничего не пушь.
 
@@ -202,12 +223,14 @@ python -m kit profile set --drive claude-gate         # явная фиксац�
 ### For an AI agent (English summary)
 
 This repo is an add-on for the upstream *Autopilot* skill (nick-vels/skills, pinned in `kit/data/upstream.pin`, installed unmodified).
-One `main` branch, one engine, three "drives": `claude` (Claude Desktop/Code on an Anthropic subscription), `codex` (Codex on a
-ChatGPT subscription), `claude-gate` (Claude Desktop 3p behind an organization gateway, non-Anthropic models). Install with
-`python -m kit install`, set the drive with `python -m kit profile set --drive <claude|codex|claude-gate>`, verify with
-`python -m kit doctor` (expect FAIL 0). Python ≥ 3.11 stdlib only; tested on Windows 11 only. Never set API keys, never edit the
-upstream skill files, never push without the owner's request. The Codex drive is implemented and unit-tested but not yet verified live
-(spike T15.0).
+One `main` branch, one engine, four "drives": `claude` (Claude Desktop/Code on an Anthropic subscription), `codex` (Codex on a
+ChatGPT subscription), `claude-gate` (Claude Desktop 3p behind an organization gateway, non-Anthropic models), and `omp` (OMP CLI
+running a local Strata model `qwen3.8-flash-next-iq3_s` over SSH tunnel with `memory.backend = "off"`, D71). Install with
+`python -m kit install` (or `python -m kit install --vendor omp --home <KIT_HOME> --omp-agent-dir <agent_dir>` for an isolated OMP
+stand), set the drive with `python -m kit profile set --drive <claude|codex|claude-gate|omp>`, verify with `python -m kit doctor`
+(expect FAIL 0). Python ≥ 3.11 stdlib only; tested on Windows 11 only. Never set API keys, never edit the upstream skill files,
+never push without the owner's request. The Codex drive is implemented and unit-tested but not yet verified live (spike T15.0);
+the OMP drive is implemented per D71 and verified with unit tests and a fake `omp` harness.
 
 ## Обновление оригинального Autopilot
 

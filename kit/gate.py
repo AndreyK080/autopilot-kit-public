@@ -50,17 +50,19 @@ FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (.+?)(?: - .*)?$")
 PYTEST_WORD = re.compile(r"""(?:^|[\s"'\\/])py\.?test(?:\.exe)?["']?(?:\s|$)""")
 GATE_ENTRYPOINT = "claude-desktop-3p"  # признак привода «Claude Desktop Gate» (D48). ANTHROPIC_BASE_URL признаком
 GATE_HOST = "claude-gate"              # НЕ является (T19.8): подписочное приложение тоже задаёт его (локальный прокси)
-DRIVES = ("claude", "claude-gate", "codex")
+DRIVES = ("claude", "claude-gate", "codex", "omp")
 
 
 def drive_of(env: dict | None = None) -> str:
-    """Привод приложения по окружению процесса: claude-gate / codex / claude / unknown (D48, сужено T19.8).
+    """Привод приложения по окружению процесса: omp / claude-gate / codex / claude / unknown (D48, D71, сужено T19.8).
 
     Хуки и program.py наследуют окружение приложения. Единственный признак гейтвея здесь — CLAUDE_CODE_ENTRYPOINT;
     он документацией не покрыт, поэтому владелец может зафиксировать привод явно (`drive` в project.toml/profile.toml,
     см. pinned_drive), а авторитетная поправка у оркестратора — plan.status из get_usage (program.py limits, T19.8).
     """
     env = os.environ if env is None else env
+    if env.get("AUTOPILOT_DRIVE") == "omp":
+        return "omp"
     if env.get("CLAUDE_CODE_ENTRYPOINT") == GATE_ENTRYPOINT:
         return GATE_HOST
     if env.get("CODEX_THREAD_ID"):
@@ -1347,7 +1349,7 @@ def _utf8_output() -> None:
 def main(argv: list[str] | None = None) -> int:
     _utf8_output()
     parser = argparse.ArgumentParser(prog="gate", description="Гейт качества проекта")
-    parser.add_argument("--hook", choices=["claude-stop", "codex-stop", "agy-stop"])
+    parser.add_argument("--hook", choices=["claude-stop", "codex-stop", "agy-stop", "omp-stop"])
     parser.add_argument(
         "--allow-no-tests", action="store_true",
         help="pytest-код 5 (не собрано ни одного теста) не считать провалом — для документных прогонов (T21.1, как в хуке по D14)",
@@ -1375,11 +1377,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         # T21.2: ручной прогон пишет привод тем же определением — на общем диске двух машин
         # report --metrics различает статистику по host, а не гадает по времени
-        live = drive_of()  # живой признак Codex/Antigravity сильнее фиксации: фиксация различает только приводы Claude (D66)
-        host = live if live in ("codex", "agy") else (pinned_drive(project) or live)
+        live = drive_of()  # живой признак Codex/Antigravity/OMP сильнее фиксации: фиксация различает только приводы Claude (D66, D71)
+        host = live if live in ("codex", "agy", "omp") else (pinned_drive(project) or live)
     record: dict = {}
     try:
-        if args.hook in ("claude-stop", "codex-stop"):
+        if args.hook in ("claude-stop", "codex-stop", "omp-stop"):
             return hook_claude_stop(project, event, host)
         if args.hook == "agy-stop":
             return hook_agy_stop(project, event)

@@ -13,6 +13,8 @@ PIN_FILE = Path(__file__).parent / "data" / "upstream.pin"
 KIT_ROOT = Path(os.path.abspath(__file__)).parent.parent  # не resolve: сетевой диск P: превратился бы в UNC, а cmd.exe в нём не работает
 OWN_SKILLS_DIR = KIT_ROOT / "skills"
 AGY_OWN_SKILLS = {"autopilot-init", "autopilot-program"}  # D64, D66: навыка ролей в Antigravity нет — роли в .agents/agents
+OMP_OWN_SKILLS = ("autopilot-init", "autopilot-program", "autopilot-roles")
+BIN_SCRIPTS = ("gate.py", "program.py", "program_page.html", "program_plan.md", "omp_gate_bridge.py")
 
 
 def kit_path_file() -> Path:
@@ -60,6 +62,12 @@ def _print_local_changes(report: dict) -> None:
     print("Файлы не перезаписаны. Верните изменения или удалите папку цели и повторите.")
 
 
+def _backup_skill_target(target: Path, owner: str, stamp: str) -> None:
+    backups = upstream.kit_home() / ".autopilot-kit" / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(target), str(backups / f"{owner}-{target.name}.bak-{stamp}"))
+
+
 def install_own_skills(skills_dir: Path = OWN_SKILLS_DIR) -> list[str]:
     """Копирует наши навыки (skills/*) рядом с autopilot; изменённые существующие — в .bak-<UTC>."""
     if not skills_dir.is_dir():
@@ -75,66 +83,176 @@ def install_own_skills(skills_dir: Path = OWN_SKILLS_DIR) -> list[str]:
                 if upstream.hash_tree(target) == upstream.hash_tree(skill):
                     continue
                 # копия не рядом: папка с SKILL.md внутри skills/ считалась бы ещё одним навыком
-                backups = upstream.kit_home() / ".autopilot-kit" / "backups"
-                backups.mkdir(parents=True, exist_ok=True)
-                owner = target.parent.parent.name.lstrip(".")
-                shutil.move(str(target), str(backups / f"{owner}-{target.name}.bak-{stamp}"))
+                _backup_skill_target(target, target.parent.parent.name.lstrip("."), stamp)
             shutil.copytree(skill, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             messages.append(f"навык {skill.name} → {target}")
     return messages
 
 
-def _apply_agents() -> None:
-    """Агенты Claude (~/.claude/agents/autopilot-*.md) из текущего профиля."""
+def install_omp_skills(agent_dir: Path, skills_dir: Path = OWN_SKILLS_DIR) -> list[str]:
+    """Копирует навыки kit и мост `autopilot-omp` в `<agent_dir>/skills/`."""
+    skills_base = Path(agent_dir) / "skills"
+    skills_base.mkdir(parents=True, exist_ok=True)
+    messages = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if skills_dir.is_dir():
+        for name in OMP_OWN_SKILLS:
+            skill = skills_dir / name
+            if not skill.is_dir():
+                continue
+            target = skills_base / name
+            if target.exists():
+                if upstream.hash_tree(target) == upstream.hash_tree(skill):
+                    continue
+                _backup_skill_target(target, "omp", stamp)
+            shutil.copytree(skill, target, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            messages.append(f"навык {name} → {target}")
+
+    bridge_dir = skills_base / "autopilot-omp"
+    bridge_file = bridge_dir / "SKILL.md"
+    bridge_text = render.OMP_BRIDGE_SKILL_MD
+    if bridge_file.exists():
+        if bridge_file.read_text(encoding="utf-8") == bridge_text:
+            return messages
+        _backup_skill_target(bridge_dir, "omp", stamp)
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    bridge_file.write_text(bridge_text, encoding="utf-8", newline="\n")
+    messages.append(f"навык autopilot-omp → {bridge_dir}")
+    return messages
+
+
+def _install_bin_and_profile() -> tuple[profile.Profile, dict]:
     models = profile.load_models()
     current = profile.load()
     render.write_models_copy()
-    for script in ("gate.py", "program.py", "program_page.html", "program_plan.md"):
+    for script in BIN_SCRIPTS:
         fsutil.write_with_backup(
             upstream.kit_home() / ".autopilot-kit" / "bin" / script,
             (Path(__file__).parent / script).read_text(encoding="utf-8"),
         )
     render.write_resolved(current, models)
     fsutil.write_with_backup(kit_path_file(), KIT_ROOT.as_posix() + "\n")
+    return current, models
+
+
+def _apply_agents() -> None:
+    """Агенты Claude (~/.claude/agents/autopilot-*.md) из текущего профиля."""
+    current, models = _install_bin_and_profile()
     for name in render.write_claude_agents(profile.resolve(current, "claude", models)):
         print(f"агент {name}")
 
 
-def cmd_install(url: str = upstream.REPO_URL, pin_file: Path = PIN_FILE) -> int:
+def _apply_omp_assets(agent_dir: Path) -> None:
+    """Скрипты в `<kit_home>/.autopilot-kit/bin/`, роли и расширение в `<agent_dir>`."""
+    current, models = _install_bin_and_profile()
+    for name in render.write_omp_agents(Path(agent_dir) / "agents", profile.resolve(current, "omp", models)):
+        print(f"агент {name}")
+    print(render.install_omp_extension(Path(agent_dir) / "extensions", upstream.kit_home()))
+
+
+def _install_omp(
+    url: str,
+    pin_file: Path,
+    omp_agent_dir: Path | None,
+) -> int:
     pin = read_pin(pin_file)
     vend = None
-    if url == upstream.REPO_URL:  # D56: копия оригинала лежит в репозитории kit — сеть не нужна
+    if url == upstream.REPO_URL:
         try:
             vend = upstream.vendored(pin)
         except upstream.VendorError as error:
             print(f"Ошибка: {error}")
             return 1
     src = vend[0] if vend else upstream.fetch(pin, url=url)
+    agent_dir = Path(omp_agent_dir) if omp_agent_dir is not None else upstream.omp_agent_dir()
     try:
         commit = vend[1] if vend else upstream.resolved_commit(src)
         hashes = upstream.hash_tree(src)
-        report = upstream.install(src, upstream.default_targets(), upstream.read_lock())
+        targets = upstream.omp_targets(agent_dir)
+        report = upstream.install(src, targets, upstream.read_lock())
         if any(i["status"] == upstream.LOCAL_CHANGES for i in report.values()):
             _print_local_changes(report)
             return 1
         lock = upstream.read_lock()
-        if not lock or lock["commit"] != commit or lock["files"] != hashes:
-            upstream.write_lock(commit, hashes, source=url)
-        stage_message = upstream.install_stage_copy(src)
-        agy_stage = upstream.install_agy_stage_copy(src)
-        if agy_stage:
-            stage_message += "\n" + agy_stage
+        expected_agent = agent_dir.as_posix()
+        if (
+            not lock
+            or lock["commit"] != commit
+            or lock["files"] != hashes
+            or lock.get("vendor") != "omp"
+            or lock.get("omp_agent_dir") != expected_agent
+        ):
+            upstream.write_lock(commit, hashes, source=url, vendor="omp", omp_agent_dir=agent_dir)
+        stage_message = upstream.install_omp_stage_copy(src, agent_dir)
     finally:
-        if not vend:  # копию в vendor не удаляем
+        if not vend:
             _cleanup(src)
     for target, item in report.items():
         print(f"{'без изменений' if item['status'] == 'unchanged' else 'установлено'}: {target}")
-    print(f"Autopilot {commit[:12]}")
+    print(f"Autopilot {commit[:12]} (omp)")
     print(stage_message)
-    for message in install_own_skills():
+    for message in install_omp_skills(agent_dir):
         print(message)
-    _apply_agents()
+    _apply_omp_assets(agent_dir)
     return 0
+
+
+def cmd_install(
+    url: str = upstream.REPO_URL,
+    pin_file: Path = PIN_FILE,
+    vendor: str = "all",
+    home: Path | None = None,
+    omp_agent_dir: Path | None = None,
+) -> int:
+    saved_home = os.environ.get("AUTOPILOT_KIT_HOME")
+    if home is not None:
+        os.environ["AUTOPILOT_KIT_HOME"] = str(home)
+    try:
+        if vendor == "omp":
+            return _install_omp(url, pin_file, omp_agent_dir)
+        if vendor != "all":
+            print(f"Ошибка: неизвестный vendor {vendor!r} (допустимы: all, omp)")
+            return 2
+        pin = read_pin(pin_file)
+        vend = None
+        if url == upstream.REPO_URL:  # D56: копия оригинала лежит в репозитории kit — сеть не нужна
+            try:
+                vend = upstream.vendored(pin)
+            except upstream.VendorError as error:
+                print(f"Ошибка: {error}")
+                return 1
+        src = vend[0] if vend else upstream.fetch(pin, url=url)
+        try:
+            commit = vend[1] if vend else upstream.resolved_commit(src)
+            hashes = upstream.hash_tree(src)
+            report = upstream.install(src, upstream.default_targets(), upstream.read_lock())
+            if any(i["status"] == upstream.LOCAL_CHANGES for i in report.values()):
+                _print_local_changes(report)
+                return 1
+            lock = upstream.read_lock()
+            if not lock or lock["commit"] != commit or lock["files"] != hashes:
+                upstream.write_lock(commit, hashes, source=url)
+            stage_message = upstream.install_stage_copy(src)
+            agy_stage = upstream.install_agy_stage_copy(src)
+            if agy_stage:
+                stage_message += "\n" + agy_stage
+        finally:
+            if not vend:  # копию в vendor не удаляем
+                _cleanup(src)
+        for target, item in report.items():
+            print(f"{'без изменений' if item['status'] == 'unchanged' else 'установлено'}: {target}")
+        print(f"Autopilot {commit[:12]}")
+        print(stage_message)
+        for message in install_own_skills():
+            print(message)
+        _apply_agents()
+        return 0
+    finally:
+        if home is not None:
+            if saved_home is None:
+                os.environ.pop("AUTOPILOT_KIT_HOME", None)
+            else:
+                os.environ["AUTOPILOT_KIT_HOME"] = saved_home
 
 
 def cmd_vendor(url: str = upstream.REPO_URL, pin_file: Path = PIN_FILE) -> int:
@@ -156,7 +274,12 @@ def cmd_status(url: str = upstream.REPO_URL) -> int:
         return 1
     ok = True
     print(f"Установлен коммит: {lock['commit']}")
-    for target in upstream.default_targets():
+    if lock.get("vendor") == "omp":
+        agent_dir = Path(lock["omp_agent_dir"]) if lock.get("omp_agent_dir") else None
+        targets = upstream.omp_targets(agent_dir)
+    else:
+        targets = upstream.default_targets()
+    for target in targets:
         if not target.exists():
             print(f"ОТСУТСТВУЕТ: {target}")
             ok = False

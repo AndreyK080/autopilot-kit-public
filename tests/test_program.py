@@ -2913,3 +2913,89 @@ def test_reserve_warning_only_where_pool_exists(drive, warns):
     if drive:
         data["drive"] = drive
     assert program.reserve_empty(data) is warns
+
+
+@pytest.fixture
+def agy_env(monkeypatch):
+    for name in ("AUTOPILOT_DRIVE", "CODEX_THREAD_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "c1")
+    monkeypatch.setenv("AUTOPILOT_KIT_NO_SERVE", "1")
+
+
+def test_agy_watch_reminder_after_orchestrator_and_start(proj, agy_env, capsys):
+    """D72: точный вызов таймера печатается там, где оркестратор бывает в начале программы и каждого этапа."""
+    for argv in (["orchestrator", "--session", "c1"], ["start", "M1"]):
+        assert program.main(["--project", str(proj), *argv]) == 0
+        out = capsys.readouterr().out
+        assert "`manage_task`" in out and "`schedule`" in out and 'CronExpression="7 * * * *"' in out
+        assert "agy-watch" in out and proj.resolve().as_posix() in out
+
+
+def test_agy_watch_reminder_silent_outside_antigravity(proj, monkeypatch):
+    for name in ("ANTIGRAVITY_CONVERSATION_ID", "AUTOPILOT_DRIVE", "CODEX_THREAD_ID"):
+        monkeypatch.delenv(name, raising=False)
+    assert program.agy_watch_reminder(proj) == ""
+
+
+def test_agy_watch_running_stage(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    write_run(proj, updatedAt=stamp(-5))
+    text = program.cmd_agy_watch(proj)
+    assert "а не слова владельца" in text and "Этап M1 идёт" in text and "`manage_subagents`" in text
+    assert 'agy-prompt M1 --answer' in text and "ничего не делай" in text and "`send_message`" not in text
+    assert "RESOURCE_EXHAUSTED" in text
+
+
+def test_agy_watch_quiet_stage_is_nudged_not_duplicated(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    write_run(proj, updatedAt=stamp(-125))
+    text = program.cmd_agy_watch(proj)
+    assert "`send_message`" in text and "Второго субагента не запускай" in text and "ничего не делай" not in text
+
+
+def test_agy_watch_waiting_and_unrecorded_stage(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    write_run(proj, waiting={"kind": "action", "note": "push?"})
+    assert "ждёт ответа владельца" in program.cmd_agy_watch(proj)
+    finished_run(proj)
+    assert "`check --record`" in program.cmd_agy_watch(proj)
+
+
+def test_agy_watch_between_stages_failed_and_finished(proj):
+    assert "следующий — M1" in program.cmd_agy_watch(proj)
+    data = program.load(proj)
+    data["stages"][0]["status"] = "failed"
+    program.save(proj, data)
+    assert "M1 провален" in program.cmd_agy_watch(proj)
+    for stage in data["stages"]:
+        stage["status"] = "passed"
+    program.save(proj, data)
+    text = program.cmd_agy_watch(proj)
+    assert "Все этапы сданы" in text and "Action=kill" in text
+
+
+def test_agy_watch_respects_pause(proj):
+    program.cmd_start(proj, "M1", adopt=False)
+    program.cmd_pause(proj, reason="owner", text="GPU занят")
+    text = program.cmd_agy_watch(proj)
+    assert "GPU занят" in text and "паузу не снимай" in text
+    program.cmd_pause(proj, until=stamp(-1))
+    assert "`program.py resume`" in program.cmd_agy_watch(proj)
+
+
+def test_agy_shell_rule_reaches_every_agent():
+    """D73: правило об оболочке лежит в задании этапа, в AGENTS.md проекта и в файле каждой роли — этап пересказывал его
+    исполнителям лишь в половине случаев, и они ошибались в каждой шестой команде."""
+    from kit import commands
+    rule = program.AGY_SHELL_RULE
+    assert rule in program.AGY_RULES
+    for needle in ("`rg`", "git grep -n --untracked", "`&&`", "`2>&1`", "python файл.py", "`powershell -Command", "WaitMsBeforeAsync"):
+        assert needle in rule, needle
+    for name in ("generic", "python-cli", "small-web"):
+        base = commands.KIT_ROOT / "templates" / name
+        assert rule in (base / "AGENTS.md").read_text(encoding="utf-8"), name
+        roles = sorted((base / ".agents" / "agents").glob("*.md"))
+        assert len(roles) == 4
+        for role in roles:
+            assert rule in role.read_text(encoding="utf-8"), role

@@ -33,6 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in COMMANDS.items():
         command = sub.add_parser(name, help=help_text)
+        if name == "install":
+            command.add_argument("--vendor", choices=["all", "omp"], default="all",
+                                 help="кого ставить: all (по умолчанию) или только omp")
+            command.add_argument("--home", type=Path, default=None,
+                                 help="домашний каталог kit (вместо ~ / AUTOPILOT_KIT_HOME)")
+            command.add_argument("--omp-agent-dir", type=Path, default=None,
+                                 help="каталог agent профиля OMP (по умолчанию <home>/.omp/profiles/autopilot/agent)")
         if name in ("update", "uninstall"):
             command.add_argument("--yes", action="store_true", help="не спрашивать подтверждение")
         if name in ("doctor", "relocate"):
@@ -85,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_output()
     args = build_parser().parse_args(argv)
     if args.command == "install":
-        return commands.cmd_install()
+        return commands.cmd_install(vendor=args.vendor, home=args.home, omp_agent_dir=args.omp_agent_dir)
     if args.command == "status":
         return commands.cmd_status()
     if args.command == "update":

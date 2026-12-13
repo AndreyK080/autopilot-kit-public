@@ -39,6 +39,7 @@
   stage continue ID                                          # этап сдан частично: следующая часть доделывает отложенное
   leftovers ID [--done --note N]                             # остаток сданного этапа и отметка, что он разобран (D26)
   codex-run ID [--exec-arg A]… | codex-status [ID] | codex-answer ID TEXT | codex-prompt ID   # привод Codex (D24)
+  omp-run ID [--omp-arg A]… [--attempt-dir DIR] [--profile P] | omp-status [ID] | omp-answer ID TEXT [--answer-id A] | omp-cancel ID | omp-prompt ID   # привод OMP (D71)
   watch [--json] | watch-prompt                              # сторож программ машины и текст его задачи (D28)
   confirm-owner [--absent]                                   # подтверждение владения записью до D48: --absent — глушить (T19.9)
   orchestrator --session SID [--usage <JSON get_usage>]         # id чата оркестратора — его будит сторож (D31);
@@ -62,9 +63,14 @@ import argparse
 import json
 import os
 import platform
+import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import tomllib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1244,11 +1250,20 @@ def evaluate(root: Path, data: dict, stage: dict, with_gate: bool = True) -> dic
     # T21.1: документный прогон (deliverable docs у прогона или у этапа плана) не обязан иметь тесты —
     # пустой сбор pytest не провал вердикта, как в хуке по D14
     docs = run.get("deliverable") == "docs" or stage.get("deliverable") == "docs"
-    gate_ok, gate_out = run_gate(root, allow_no_tests=docs) if with_gate else (None, "гейт не запускался (--no-gate)")
+    if not with_gate:
+        gate_ok, gate_out = (None, "гейт не запускался (--no-gate)")
+    elif data.get("drive") == "omp" or drive_id(root=root) == "omp":
+        gate_ok, gate_out = verify_omp_stage(root, data, stage, allow_no_tests=docs)
+    else:
+        gate_ok, gate_out = run_gate(root, allow_no_tests=docs)
     timed_out = False
     if gate_ok is False and gate_timed_out(gate_out):
         # T29.7: предел времени — не падение тестов; один повтор, прежде чем что-то решать
-        gate_ok, gate_out = run_gate(root, allow_no_tests=docs)
+        gate_ok, gate_out = (
+            verify_omp_stage(root, data, stage, allow_no_tests=docs)
+            if (data.get("drive") == "omp" or drive_id(root=root) == "omp")
+            else run_gate(root, allow_no_tests=docs)
+        )
         if gate_ok:
             warnings.append("гейт прошёл со второго запуска: первый не уложился в предел времени (машина была занята)")
         elif gate_timed_out(gate_out):
@@ -1975,7 +1990,7 @@ def drive_confirmed(usage: dict | None) -> str | None:
     return None
 
 
-DRIVES = ("claude", "claude-gate", "codex")
+DRIVES = ("claude", "claude-gate", "codex", "omp")
 
 
 def pinned_drive(root: Path | None = None) -> str | None:
@@ -1997,14 +2012,17 @@ def pinned_drive(root: Path | None = None) -> str | None:
 
 
 def drive_id(env: dict | None = None, root: Path | None = None) -> str:
-    """Привод приложения: claude-gate / codex / claude / unknown (D48, сужено T19.8).
+    """Привод приложения: omp / claude-gate / codex / agy / claude / unknown (D48, D71, сужено T19.8).
 
-    Порядок: явная фиксация владельца (project.toml, profile.toml), затем живые признаки окружения.
+    Порядок: явный признак привода (AUTOPILOT_DRIVE=omp, CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID),
+    явная фиксация владельца (project.toml, profile.toml), затем признаки Claude.
     `ANTHROPIC_BASE_URL` признаком НЕ является: подписочное приложение тоже задаёт его (локальный прокси),
     а настоящий адрес гейтвея лежит в ~/.claude/settings.json. Авторитетная поправка — `drive_confirmed`
     из ответа get_usage (её применяют `limits` и `orchestrator --usage`).
     """
     env = os.environ if env is None else env
+    if env.get("AUTOPILOT_DRIVE") == "omp":
+        return "omp"
     if env.get("CODEX_THREAD_ID"):
         return "codex"  # живой признак Codex однозначен — фиксация его не переопределяет
     if env.get("ANTIGRAVITY_CONVERSATION_ID"):
@@ -2048,7 +2066,7 @@ def cmd_orchestrator(root: Path, session: str, usage: dict | None = None) -> str
     # привод: подтверждение из get_usage (T19.8) > живой признак Codex/Antigravity (программа переехала в другое
     # приложение — D66) > ранее подтверждённый > фиксация/окружение
     live = drive_id(root=root)
-    drive = drive_confirmed(usage) or (live if live in ("codex", "agy") else None) or data.get("drive") or live
+    drive = drive_confirmed(usage) or (live if live in ("codex", "agy", "omp") else None) or data.get("drive") or live
     data["drive"] = drive
     data["orchestratorMachine"] = machine_id(root, drive)
     save(root, data)
@@ -2444,6 +2462,8 @@ def _watch_decide(root: Path, data: dict, memory: dict, app_restart: datetime | 
     else:
         if str(stage.get("sessionId") or "").startswith("codex-exec:"):
             return {**item, "stage": stage["id"], "note": "этап в Codex — оркестратор Codex следит сам задачей в чате"}
+        if data.get("drive") == "omp" or str(stage.get("sessionId") or "").startswith("omp-"):
+            return _omp_watch_decide(root, data, stage, item)
         run = read_run(root)
         verdict = evaluate(root, data, stage, with_gate=False)["verdict"]
         if verdict == "waiting" or stage["status"] == "waiting":
@@ -2518,7 +2538,119 @@ def _watch_decide(root: Path, data: dict, memory: dict, app_restart: datetime | 
     return item
 
 
-def cmd_watch() -> list[dict]:
+def _find_omp_pilot_repo(root_dir: Path | None = None) -> Path | None:
+    """Ищет каталог с `omp_pilot/notify.py` для fallback `python -m omp_pilot.notify`."""
+    candidates: list[Path] = []
+    env_repo = os.environ.get("OMP_PILOT_REPO", "").strip()
+    if env_repo:
+        candidates.append(Path(env_repo))
+    py_path = os.environ.get("PYTHONPATH", "")
+    for entry in py_path.split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            candidates.append(Path(entry))
+    try:
+        candidates.extend(Path(__file__).resolve().parents)
+    except OSError:
+        pass
+    if root_dir is not None and str(root_dir).strip():
+        candidates.append(root_dir)
+    default_repo = Path(r"<папка проектов>\проект H")
+    if default_repo.exists():
+        candidates.append(default_repo)
+
+    seen: set[str] = set()
+    for base in candidates:
+        try:
+            resolved = base.resolve()
+        except OSError:
+            resolved = base
+        key = os.path.normcase(str(resolved))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if (resolved / "omp_pilot" / "notify.py").is_file():
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def _notify_watch_item(item: dict) -> None:
+    """Отправляет Windows-уведомление владельцу для записи сторожа с `action == 'notify_owner'` (D3)."""
+    stage_id = str(item.get("stage") or "unknown")
+    omp_info = item.get("omp") if isinstance(item.get("omp"), dict) else {}
+    omp_state = omp_info.get("state")
+    reason = str(item.get("message") or item.get("note") or "Требуется внимание владельца")
+    if omp_state in ("waiting_owner", "blocked", "accepted"):
+        event = str(omp_state)
+    elif "ждёт владельца" in reason or "waiting_owner" in str(item.get("note") or ""):
+        event = "waiting_owner"
+    else:
+        event = "blocked"
+    prog_name = Path(str(item.get("root") or "")).name
+
+    try:
+        from omp_pilot.notify import build_notification_payload, send_windows_notification
+
+        payload = build_notification_payload(event, stage_id, reason, program_id=prog_name)
+        res = send_windows_notification(
+            payload["title"],
+            payload["body"],
+            stage_id=stage_id,
+            event=event,
+        )
+        item["notified"] = bool(getattr(res, "delivered", False))
+        if getattr(res, "error", None):
+            item["notifyError"] = str(res.error)
+        return
+    except ImportError:
+        pass
+    except Exception as exc:
+        item["notified"] = False
+        item["notifyError"] = f"{type(exc).__name__}: {exc}"
+        return
+
+    # Fallback: запуск CLI `python -m omp_pilot.notify` с передачей каталога `omp_pilot` через PYTHONPATH
+    raw_root = str(item.get("root") or "").strip()
+    root_dir = Path(raw_root) if raw_root else None
+    repo_dir = _find_omp_pilot_repo(root_dir)
+    cmd = [
+        sys.executable,
+        "-m",
+        "omp_pilot.notify",
+        "--stage",
+        stage_id,
+        "--event",
+        event,
+        "--reason",
+        reason,
+        "--program",
+        prog_name,
+        "--json",
+    ]
+    env = dict(os.environ)
+    if repo_dir is not None:
+        existing_pp = env.get("PYTHONPATH", "")
+        parts = [p for p in existing_pp.split(os.pathsep) if p] if existing_pp else []
+        repo_str = str(repo_dir)
+        if os.path.normcase(repo_str) not in {os.path.normcase(p) for p in parts}:
+            parts.insert(0, repo_str)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    try:
+        cwd = str(root_dir) if (root_dir is not None and (root_dir / "omp_pilot" / "notify.py").is_file()) else None
+        n_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, **n_kw)
+        item["notified"] = proc.returncode == 0
+        if proc.returncode != 0:
+            item["notifyError"] = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+    except Exception as exc:
+        item["notified"] = False
+        item["notifyError"] = f"{type(exc).__name__}: {exc}"
+
+
+def cmd_watch(notify: bool = False) -> list[dict]:
     """Обход всех программ реестра: решения сторожа. Поднимает серверы дашбордов (кроме тестов)."""
     path = registry_path()
     try:
@@ -2558,6 +2690,10 @@ def cmd_watch() -> list[dict]:
             results.append({"root": str(root), "action": "none", "note": f"не разобрать: {error}"})
     save_watch_memory(memory)
     watch_last_path().write_text(now() + "\n", encoding="utf-8")  # по нему пульт видит, что сторож не запускался (D43); разрыв по нему же ловит перезапуск приложения (T21.16)
+    if notify:
+        for item in results:
+            if item.get("action") == "notify_owner":
+                _notify_watch_item(item)
     return results
 
 
@@ -2644,6 +2780,22 @@ def codex_stage_prompt(data: dict, stage: dict) -> str:
     return head + body.rstrip() + "\n\n" + CODEX_RULES.replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", stage["id"])
 
 
+# Правило об оболочке Antigravity (D73): одна строка для задания этапа, AGENTS.md проекта и файлов ролей. Основа — разбор
+# журналов 16.11–10.12.2026: 12 % команд (862 из 7441) кончились ошибкой, из них около 300 — это `rg`/`tail` без установки,
+# `&&` и `python -c` с кавычками в PowerShell 5.1; в исполнителях доля ошибок выше всего (16 %), а этап пересказывал
+# правило исполнителям лишь в половине случаев (83 из 165 заданий), поэтому оно лежит ещё и в файлах ролей.
+AGY_SHELL_RULE = (
+    "Команды Antigravity идут через Windows PowerShell 5.1 и ввода не получают. Нет `rg`, `grep`, `tail`, `head`, `wc` и "
+    "`ls -la`: ищи `git grep -n --untracked <шаблон>` или `Select-String`, конец вывода — `| Select-Object -Last N`, "
+    "список файлов — `Get-ChildItem -Force`. `&&` и `||` не работают — разделяй команды `;`. Не дописывай `2>&1` к python, "
+    "pytest и unittest: stderr и так попадает в вывод, а PowerShell объявит ошибкой даже зелёный запуск. `python -c` — "
+    "только короткая однострочная команда без двойных кавычек внутри; всё длиннее или с кавычками запиши в файл `.py` "
+    "инструментом записи и запусти `python файл.py`. Не вкладывай `powershell -Command \"…\"` с `$` внутри (внешняя "
+    "оболочка съедает `$x` и `$_`, и `Get-Content` без пути вечно ждёт ввода). Короткие команды запускай с "
+    "`WaitMsBeforeAsync` не меньше 60000, чтобы они не уходили в фон — фоновую задачу, которая не кончилась, никто не "
+    "разбудит."
+)
+
 AGY_RULES = (
     "Ты субагент: владелец тебя не видит, вопросы и итог читает главный агент — оркестратор программы.\n"
     "- Роли Autopilot лежат в `.agents/agents/` (`autopilot-executor`, `autopilot-reviewer-spec`, `autopilot-reviewer-craft`, "
@@ -2656,10 +2808,11 @@ AGY_RULES = (
     "(T24.1).\n"
     "- Сдав этап (коммит «Autopilot: сборка сдана» сделан), закончи работу сообщением «Этап {stage} сдан: <итог одной строкой>».\n"
     "- `.autopilot/program.json` и `.autopilot/PROGRAM.md` ведёт оркестратор — не правь и не коммить их. Ничего не пушь.\n"
-    "- Долгую работу (тест, сборка) не оставляй идти после конца своей работы: сторожа в Antigravity нет, дождись её здесь же.\n"
+    "- Долгую работу (тест, сборка) не оставляй идти после конца своей работы: дождись её здесь же (сторож программы будит "
+    "только оркестратора).\n"
     "- Скрипты kit вызывай через переходники в проекте: `python .autopilot-kit/gate.py`, `python .autopilot-kit/program.py` "
     "(команду к скрипту из домашней папки режим Auto каждый раз останавливает вопросом владельцу).\n"
-    "- " + 'Команды Antigravity идут через PowerShell и ввода не получают: не вкладывай `powershell -Command "…"` с `$` внутри (внешняя оболочка съедает `$x` и `$_`, и команда вроде `Get-Content` без пути вечно ждёт ввода), для подсчётов и разбора файлов пиши `python -c` или скрипт; короткие команды запускай с `WaitMsBeforeAsync` не меньше 60000, чтобы они не уходили в фон — фоновую задачу, которая не кончилась, никто не разбудит.' + " Передай это правило каждому своему субагенту.\n"
+    "- " + AGY_SHELL_RULE + " Передай это правило каждому своему субагенту.\n"
 )
 
 
@@ -2682,6 +2835,82 @@ def agy_stage_prompt(data: dict, stage: dict, answer: str | None = None) -> str:
         if rules_block(data, stage):
             body += "\n" + "\n".join(rules_block(data, stage)) + "\n"
     return head + body.rstrip() + "\n\n" + AGY_RULES.replace("{stage}", stage["id"])
+
+
+# ── сторож Antigravity (D72): повторяющийся таймер App будит оркестратора программы ──
+
+AGY_WATCH_CRON = "7 * * * *"  # раз в час: после сброса квоты простой не дольше часа, холостой тик — один ход оркестратора
+AGY_WATCH_PROMPT = ("Сторож программы Autopilot. В папке {root} выполни `python .autopilot-kit/program.py agy-watch` и сделай "
+                    "то, что он напечатает; делать нечего — ответь одной строкой и закончи ход.")
+
+
+def agy_watch_reminder(root: Path) -> str:
+    """Приписка к выводу `orchestrator` и `start` внутри Antigravity: точный вызов таймера (D72)."""
+    if drive_id(root=root) != "agy":
+        return ""
+    prompt = AGY_WATCH_PROMPT.format(root=Path(root).resolve().as_posix())
+    return ("\nСторож программы (D72): выполни `manage_task` (Action=list). Таймера «Сторож программы Autopilot» в списке нет — "
+            f"вызови инструмент `schedule`: CronExpression=\"{AGY_WATCH_CRON}\", Prompt=\"{prompt}\" (без DurationSeconds и "
+            "TimerCondition, чтобы сообщения субагентов его не отменяли). Один таймер на программу.")
+
+
+def cmd_agy_watch(root: Path) -> str:
+    """Тик сторожа Antigravity (D72): что оркестратору делать сейчас. Жив ли субагент этапа, отсюда не видно — это
+    оркестратор смотрит в `manage_subagents`; здесь решение по состоянию программы и прогона. Ничего не меняет."""
+    data = load(root)
+    return ("Сторож программы. Это тик таймера, а не слова владельца: ни ответа на вопрос, ни разрешения из него не "
+            f"следует.\n{cmd_track(root)}\n{_agy_watch_step(root, data)}")
+
+
+def _agy_watch_step(root: Path, data: dict) -> str:
+    quiet_line = "ответь одной строкой и закончи ход"
+    stop_timer = "отмени этот таймер (`manage_task`: Action=list, затем Action=kill с его TaskId)"
+    pause = data.get("pause")
+    if pause:
+        until = _instant(pause.get("until") or "")
+        if pause_reason(pause) == "limit" and until.year > 1 and until <= datetime.now(timezone.utc):
+            return "Пауза по лимиту, срок вышел: `program.py resume`, затем продолжай программу по §8."
+        return f"{pause_text(pause)}. Ничего не запускай и паузу не снимай — {quiet_line}."
+    stage = active_stage(data)
+    if stage is None:
+        failed = next((s for s in data["stages"] if s["status"] == "failed"), None)
+        if failed:
+            return f"Этап {failed['id']} провален и ждёт решения владельца (§5). Ничего не запускай — {quiet_line}."
+        pending = next_pending(data)
+        if pending is None:
+            return f"Все этапы сданы или пропущены: {stop_timer}; итоговый отчёт (§7) ещё не дан — дай."
+        return (f"Идущего этапа нет, следующий — {pending['id']}. Продолжай программу по §10 с шага 1 (`next --json` → "
+                "`start` → `agy-prompt` → субагент). Если ты задал владельцу вопрос и ответа ещё нет — не запускай, "
+                f"{quiet_line}.")
+    sid = stage["id"]
+    run = read_run(root)
+    mine = run if run and run_belongs(stage, run) else None
+    verdict = evaluate(root, data, stage, with_gate=False)["verdict"]
+    if verdict == "waiting" or stage["status"] == "waiting":
+        return (f"Этап {sid} ждёт ответа владельца. Если владелец уже ответил в этом чате, а субагента этапа нет — продолжи "
+                f"этап (`agy-prompt {sid} --answer \"<его слова>\"`, §10 п.3). Иначе напомни вопрос одной строкой и закончи ход.")
+    if verdict in ("passed", "failed"):
+        return f"Прогон этапа {sid} закончен ({verdict}), программа его не учла: `check --record` и действуй по §10 п.3."
+    hold = active_hold(data, stage, mine)
+    if hold:
+        return f"Этап {sid} ждёт до {local_when(hold['until'])}: {hold['reason']}. Не трогай — {quiet_line}."
+    quiet = _minutes_since((mine or {}).get("updatedAt") or stage.get("startedAt"))
+    minutes = int(quiet or 0)
+    lines = [
+        f"Этап {sid} идёт, прогон обновлялся {minutes} мин назад. Выполни `manage_subagents` (Action=list).",
+        "- Живого субагента этого этапа нет (квота, ошибка, перезапуск App): `check --record`, затем новый субагент `self` с "
+        f"текстом `program.py agy-prompt {sid} --answer \"Продолжай прогон Autopilot с места остановки\"`. Прежний умер из-за "
+        "квоты или нехватки мощности (429, RESOURCE_EXHAUSTED, 503) — владельца не зови: не вышло сейчас, следующий тик "
+        f"попробует снова. По другой причине второй раз подряд — скажи владельцу и {stop_timer}.",
+    ]
+    if quiet is not None and quiet >= WATCH_QUIET_MIN:
+        lines.append(f"- Субагент жив, но прогон молчит {minutes} мин — `send_message` ему: «Сторож: прогон молчит {minutes} мин. "
+                     "Проверь фоновые задачи (`manage_task` list), зависшую отмени и продолжай; идёт долгая работа — ответь, "
+                     "какая». Второго субагента не запускай.")
+    else:
+        lines.append(f"- Субагент жив — ничего не делай, {quiet_line}.")
+    lines.append("Двух субагентов одного этапа одновременно не бывает: новый — только когда старого в списке нет.")
+    return "\n".join(lines)
 
 
 def codex_command() -> list[str]:
@@ -2819,6 +3048,1146 @@ def cmd_codex_answer(root: Path, sid: str, text: str) -> str:
     stage["sessionId"] = f"codex-exec:{run['pid']}"
     save(root, data)
     return f"этап {sid}: ответ отправлен (codex exec resume {thread}, pid {run['pid']})"
+
+
+# ── привод OMP (D71): этап — detached NDJSON-RPC supervisor поверх `omp --mode rpc` ──
+
+OMP_DEFAULT_PROFILE = "autopilot"
+OMP_HEARTBEAT_SEC = 30.0
+OMP_IDLE_WATCH_SEC = 900.0
+OMP_D4B_UNCERTAIN = "не удалось установить, жив ли предыдущий запуск"
+
+OMP_RULES = (
+    "Владелец читает только чат оркестратора; оркестратор пересылает ему твои вопросы и возвращает ответы сюда.\n"
+    "- Вызов навыков и роли: роли субагентов заданы в `.omp/agents/` (`autopilot-executor`, "
+    "`autopilot-reviewer-spec`, `autopilot-reviewer-craft`, `autopilot-final-reviewer`), отдельный вызов "
+    "`autopilot-roles` не нужен. Для адаптации инструкций Autopilot используй навык-мост `/skill:autopilot-omp`.\n"
+    "- Замены инструментов OMP (`06 §6.3`): `Agent`/`Task`/`invoke_subagent` → `task` (`agent: <имя роли>`, "
+    "строго последовательно из-за одного слота Strata, без worktree); `Read`/`Write`/`Edit` → `read`/`write`/`edit`; "
+    "`Bash` → `bash` (без вложенного `powershell -Command \"…\"` с `$`, для подсчётов — `python -c` или скрипт); "
+    "`TodoWrite` → `todo`; `WebFetch`/`WebSearch` → `read`/`web_search`; "
+    "`SendMessage`, `PushNotification`, `ToolSearch`, `show_pane`, `preview_start` недоступны.\n"
+    "- Когда Autopilot ждёт владельца (`ap.py ask`), не используй интерактивный вопрос (`AskUserQuestion`, "
+    "`request_user_input`, `ask`): прогон идёт без человека. Задай вопрос текстом **последним сообщением хода** — "
+    "дословно, с вариантами и рекомендацией — и закончи ход. Ответ придёт следующим запуском этой же сессии "
+    "(`omp-answer` / `--resume`); первой строкой напиши «Ответ владельца получен через оркестратора: "
+    "<ответ кратко>» и до первой работы выполни `python .autopilot/ap.py answered`.\n"
+    "- Правило гейта (G4): расширение `session_stop` (`omp-gate`) не срабатывает внутри субагентов `task`. "
+    "Каждый субагент и диспетчер обязан перед словом «готово» выполнить `python .autopilot-kit/gate.py` и показать "
+    "его вывод; диспетчер запускает `python .autopilot-kit/gate.py` после каждого тикета.\n"
+    "- Скрипты kit вызывай через переходники проекта: `python .autopilot-kit/gate.py` и "
+    "`python .autopilot-kit/program.py` (или `python \"{program_py}\" --project . ...`).\n"
+    "- Документы проекта (AGENTS.md, CLAUDE.md, README, ADR, SYSTEM_SPEC) не должны содержать чисел, которые "
+    "меняются с каждым прогоном: число тестов, секунды, размеры, номера строк — указывай команду проверки (T24.1).\n"
+    "- Сдав этап (коммит «Autopilot: сборка сдана» сделан), закончи ход сообщением «Этап {stage} сдан: "
+    "<итог одной строкой>». Долгие фоновые команды не оставляй после конца хода.\n"
+    "- `.autopilot/program.json` и `.autopilot/PROGRAM.md` ведёт оркестратор — не правь и не коммить их. Ничего не пушь.\n"
+)
+
+
+def omp_stage_prompt(data: dict, stage: dict, answer: str | None = None) -> str:
+    """Задание этапа (или продолжения по ответу владельца) для `omp --mode rpc` (`06 §5`)."""
+    sid = stage["id"]
+    adopted = bool(stage.get("adopted"))
+    skill = "/skill:autopilot-stage" if adopted else "/skill:autopilot"
+    head = (
+        f"Ты — сессия этапа {sid} программы прогонов Autopilot. Оркестратор — другой процесс; "
+        "итог он проверит по файлам `.autopilot/`, гейту и git.\n\n"
+    )
+    if answer is not None:
+        body = (
+            f"1. Вызови навык {skill} без аргументов — он продолжит начатый прогон этапа по `.autopilot/state.js`.\n"
+            "2. Если прогон ждал владельца, первой строкой напиши «Ответ владельца получен через оркестратора: "
+            "<ответ кратко>» и до первой работы выполни `python .autopilot/ap.py answered`. "
+            "Слова оркестратора (ответ владельца или причины ремонта):\n\n"
+            f"-----\n{answer.strip()}\n-----\n"
+        )
+    elif adopted:
+        body = (
+            f"1. Вызови навык {skill} без аргументов — он продолжит начатый прогон по `.autopilot/state.js`.\n\n"
+            + "\n".join(decisions_block(data))
+        )
+    else:
+        body = (
+            f"1. Вызови навык {skill} с аргументами между линиями ниже и веди прогон по нему "
+            "(роли заданы в `.omp/agents/`, отдельный вызов `autopilot-roles` не нужен).\n\n"
+            "-----\n" + brief(data, stage, rules=False) + "-----\n"
+        )
+        if rules_block(data, stage):
+            body += "\n" + "\n".join(rules_block(data, stage)) + "\n"
+    rules = OMP_RULES.replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", sid)
+    return head + body.rstrip() + "\n\n" + rules
+
+
+def omp_command() -> list[str]:
+    """Как запускать omp: `OMP_CLI_PATH`, `omp` из PATH, или стандартные пути Windows; .py — через python."""
+    path = os.environ.get("OMP_CLI_PATH") or shutil.which("omp")
+    if not path and os.name == "nt":
+        candidates = []
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "omp" / "omp.exe")
+        pilot_root = os.environ.get("OMP_PILOT_ROOT") or r"C:\omp-pilot"
+        candidates.append(Path(pilot_root) / "bin" / "omp.exe")
+        for cand in candidates:
+            if cand.is_file():
+                path = str(cand)
+                break
+    if not path:
+        raise ProgramError("omp не найден: нет OMP_CLI_PATH, omp в PATH и omp.exe в стандартных каталогах")
+    return [sys.executable, path] if str(path).lower().endswith(".py") else [path]
+
+
+def _omp_write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+        for attempt in range(10):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _omp_read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _omp_lock_pid(lock_path: Path) -> int | None:
+    data = _omp_read_json(lock_path)
+    pid = data.get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+
+def _omp_acquire_lock(att_dir: Path, pid: int | None = None, *, allow_pids: tuple[int, ...] = ()) -> Path:
+    att_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = att_dir / "attempt.lock"
+    owner_pid = os.getpid() if pid is None else int(pid)
+    payload = json.dumps({"pid": owner_pid, "acquiredAt": now()}, ensure_ascii=False) + "\n"
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(payload)
+            return lock_path
+        except FileExistsError:
+            cur_pid = _omp_lock_pid(lock_path)
+            if cur_pid is not None and cur_pid not in allow_pids and pid_alive(cur_pid):
+                raise ProgramError(f"попытка уже выполняется (attempt.lock, pid {cur_pid})")
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+    raise ProgramError("не удалось захватить attempt.lock")
+
+
+def _omp_release_lock(att_dir: Path, expected_pid: int | None = None) -> None:
+    lock_path = att_dir / "attempt.lock"
+    if not lock_path.exists():
+        return
+    if expected_pid is not None:
+        cur_pid = _omp_lock_pid(lock_path)
+        if cur_pid is not None and cur_pid != expected_pid:
+            return
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
+def _omp_kill_tree(pid: int | None) -> None:
+    if not pid or pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(int(pid))],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10.0, check=False,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        os.kill(int(pid), 9)
+    except OSError:
+        pass
+
+
+def _omp_child_env(profile: str, program_id: str, sid: str, attempt: int, att_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper == "OMP_PROFILE" or upper.startswith("HINDSIGHT_"):
+            env.pop(key, None)
+    env["AUTOPILOT_DRIVE"] = "omp"
+    env["OMP_PILOT_PROGRAM"] = program_id
+    env["OMP_PILOT_STAGE"] = sid
+    env["OMP_PILOT_ATTEMPT"] = str(attempt)
+    env["OMP_PILOT_ATTEMPT_DIR"] = str(att_dir)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _omp_read_events(events_path: Path) -> list[dict]:
+    if not events_path.is_file():
+        return []
+    out = []
+    for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def _omp_extract_from_events(events: list[dict]) -> tuple[str | None, str | None, bool, str | None]:
+    sid, sfile, settled, last_type = None, None, False, None
+    for ev in events:
+        data = ev.get("data")
+        if isinstance(data, dict):
+            sid = str(data["sessionId"]) if data.get("sessionId") else sid
+            sfile = str(data["sessionFile"]) if data.get("sessionFile") else sfile
+            if data.get("isSettled") is True:
+                settled = True
+        if ev.get("sessionId"):
+            sid = str(ev["sessionId"])
+        if ev.get("sessionFile"):
+            sfile = str(ev["sessionFile"])
+        etype = ev.get("type")
+        if isinstance(etype, str) and (etype != "response" or ev.get("success") is False):
+            last_type = etype
+        if etype == "session_settled" or (etype == "prompt_result" and ev.get("sessionSettled") is True):
+            settled = True
+    return sid, sfile, settled, last_type
+
+
+def _omp_scan_sessions_after_spawn(sessions_dir: Path, spawned_at: str | None) -> tuple[str | None, str | None]:
+    if not sessions_dir.is_dir():
+        return None, None
+    spawn_ts = _instant(spawned_at).timestamp() if spawned_at and _instant(spawned_at).year > 1 else None
+    candidates: list[tuple[float, Path]] = []
+    for item in sessions_dir.iterdir():
+        if not item.is_file() or item.suffix.lower() != ".jsonl":
+            continue
+        try:
+            mtime = item.stat().st_mtime
+        except OSError:
+            continue
+        if spawn_ts is not None and mtime < (spawn_ts - 1.0):
+            continue
+        candidates.append((mtime, item))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda p: p[0], reverse=True)
+    chosen = candidates[0][1]
+    sid = None
+    try:
+        for line in chosen.read_text(encoding="utf-8", errors="replace").splitlines()[:5]:
+            raw = line.strip()
+            if not raw:
+                continue
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("sessionId"):
+                sid = str(obj["sessionId"])
+                break
+    except (OSError, ValueError):
+        pass
+    return sid or chosen.stem, str(chosen)
+
+
+def _omp_query_lease(session_id: str, profile: str = OMP_DEFAULT_PROFILE, cwd: Path | None = None) -> str:
+    """D4b: проверка владения сессией через `get_session_lease` (RPC) или `omp session lease --json`. Возвращает held|free|unknown."""
+    try:
+        cmd = omp_command()
+    except ProgramError:
+        return "unknown"
+    env = dict(os.environ)
+    env["AUTOPILOT_DRIVE"] = "omp"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    no_win_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+    # 1. Короткоживущий RPC `get_session_lease`
+    try:
+        proc = subprocess.Popen(
+            [*cmd, "--mode", "rpc", "--profile", profile, "--no-ui"],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", **no_win_kw,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            out_q: queue.Queue[str | None] = queue.Queue()
+
+            def _rd() -> None:
+                try:
+                    for line in proc.stdout:
+                        out_q.put(line)
+                except Exception:
+                    pass
+                finally:
+                    out_q.put(None)
+
+            threading.Thread(target=_rd, daemon=True).start()
+            req_id = "lease-1"
+            proc.stdin.write(json.dumps({"type": "get_session_lease", "id": req_id, "sessionIds": [session_id]}) + "\n")
+            proc.stdin.flush()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    line = out_q.get(timeout=max(0.05, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+                if line is None:
+                    break
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("type") == "response" and ev.get("id") == req_id:
+                    if ev.get("success") is True and isinstance(ev.get("data"), dict):
+                        data = ev["data"]
+                        if session_id in [str(x) for x in (data.get("held") or [])]:
+                            return "held"
+                        if session_id in [str(x) for x in (data.get("unknown") or [])]:
+                            return "unknown"
+                        return "free"
+                    break
+        finally:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            _omp_kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+    except OSError:
+        pass
+    # 2. Fallback: CLI `omp --profile <profile> session lease --json -- <id>`
+    try:
+        res = subprocess.run(
+            [*cmd, "--profile", profile, "session", "lease", "--json", "--", session_id],
+            cwd=str(cwd) if cwd is not None else None,
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10.0, check=False,
+            **no_win_kw,
+        )
+        if res.returncode == 0:
+            payload = json.loads((res.stdout or "{}").strip() or "{}")
+            if isinstance(payload, dict):
+                if session_id in [str(x) for x in (payload.get("held") or [])]:
+                    return "held"
+                if session_id in [str(x) for x in (payload.get("unknown") or [])]:
+                    return "unknown"
+                return "free"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return "unknown"
+
+
+def _omp_attempt_path(root: Path, att: dict) -> Path:
+    raw = Path(att["attemptDir"])
+    return raw if raw.is_absolute() else (root / raw)
+
+
+def _omp_supervisor(root: Path, sid: str, att_dir: Path, profile: str = OMP_DEFAULT_PROFILE,
+                    resume: str | None = None, prompt_file: Path | None = None,
+                    rules_file: Path | None = None, omp_args: list[str] | None = None) -> int:
+    """Встроенный detached supervisor: поднимает `omp --mode rpc`, пишет `events.jsonl`/`state.json`/`last.txt`."""
+    att_dir = Path(att_dir)
+    (att_dir / "commands").mkdir(parents=True, exist_ok=True)
+    (att_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    processed_dir = att_dir / "commands" / "processed"
+    my_pid = os.getpid()
+
+    meta = _omp_read_json(att_dir / "attempt.json")
+    meta.update({
+        "spawnedAt": meta.get("spawnedAt") or now(),
+        "supervisorPid": my_pid,
+        "stageId": sid,
+        "profile": profile,
+        "projectDir": str(root),
+        "mode": "resume" if resume else "start",
+    })
+    if resume:
+        meta["resume"] = resume
+    _omp_write_json_atomic(att_dir / "attempt.json", meta)
+
+    crash_after_spawn = os.environ.get("OMP_PILOT_CRASH_AFTER_SPAWN") == "1"
+    if crash_after_spawn:
+        return 1
+
+    try:
+        _omp_acquire_lock(att_dir, pid=my_pid, allow_pids=(my_pid, os.getppid()))
+    except ProgramError:
+        return 1
+
+    prompt_text = (prompt_file.read_text(encoding="utf-8") if prompt_file and prompt_file.is_file()
+                   else (att_dir / "prompt.txt").read_text(encoding="utf-8"))
+    rules_path = rules_file if rules_file and rules_file.is_file() else (att_dir / "OMP_RULES.md")
+    state_path = att_dir / "state.json"
+    events_path = att_dir / "events.jsonl"
+
+    state_data = _omp_read_json(state_path)
+    state_data.update({
+        "state": "running",
+        "supervisorPid": my_pid,
+        "mode": "rpc",
+        "degraded": False,
+        "isSettled": False,
+        "startedAt": now(),
+        "heartbeatAt": now(),
+        "updatedAt": now(),
+        "reason": "supervisor started",
+    })
+    _omp_write_json_atomic(state_path, state_data)
+
+    attempt_num = int(meta.get("attempt") or 1)
+    program_id = str(meta.get("programId") or root.name)
+    cmd = [*omp_command(), "--mode", "rpc", "--profile", profile, "--no-ui", "--session-dir", str(att_dir / "sessions")]
+    if rules_path.is_file():
+        cmd.extend(["--append-system-prompt", str(rules_path)])
+    if resume:
+        cmd.extend(["--resume", resume])
+    if omp_args:
+        cmd.extend(omp_args)
+
+    proc: subprocess.Popen[str] | None = None
+    stderr_fh = None
+    forced_kill = False
+    try:
+        stderr_fh = open(att_dir / "omp.stderr.log", "a", encoding="utf-8", errors="replace")
+        sup_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        proc = subprocess.Popen(
+            cmd, cwd=str(root),
+            env=_omp_child_env(profile, program_id, sid, attempt_num, att_dir),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_fh,
+            text=True, encoding="utf-8", errors="replace", **sup_kw,
+        )
+        state_data.update({"ompPid": proc.pid, "updatedAt": now()})
+        _omp_write_json_atomic(state_path, state_data)
+
+        out_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    out_q.put(line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        pending: list[dict] = []
+        eof = False
+        seq = 0
+
+        def _next_id(prefix: str) -> str:
+            nonlocal seq
+            seq += 1
+            return f"{prefix}-{seq}"
+
+        def _send(payload: dict) -> None:
+            assert proc is not None and proc.stdin is not None
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+
+        def _append_ev(ev: dict) -> dict:
+            entry = dict(ev)
+            entry.setdefault("timestamp", now())
+            with open(events_path, "a", encoding="utf-8", newline="\n") as efh:
+                efh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                efh.flush()
+            return entry
+
+        def _read_ev(timeout: float, use_pending: bool = True) -> dict | None:
+            nonlocal eof
+            if use_pending and pending:
+                return pending.pop(0)
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0 or eof:
+                    return None
+                try:
+                    raw_line = out_q.get(timeout=min(0.1, rem))
+                except queue.Empty:
+                    continue
+                if raw_line is None:
+                    eof = True
+                    return None
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    ev = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                _append_ev(ev)
+                if ev.get("type") == "extension_ui_request" and ev.get("method") in ("select", "confirm", "input", "editor"):
+                    try:
+                        _send({"type": "extension_ui_response", "id": ev.get("id"), "cancelled": True})
+                    except OSError:
+                        pass
+                return ev
+
+        def _wait_resp(cmd_id: str, cmd_name: str, timeout: float = 10.0) -> dict | None:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                ev = _read_ev(max(0.05, deadline - time.monotonic()), use_pending=False)
+                if ev is None:
+                    return None
+                if ev.get("type") == "response" and (ev.get("id") == cmd_id or ev.get("command") == cmd_name):
+                    return ev
+                pending.append(ev)
+            return None
+
+        # Handshake: ready -> negotiate_protocol -> get_state
+        first_ev = _read_ev(5.0, use_pending=False)
+        if first_ev is not None:
+            if first_ev.get("type") == "ready":
+                neg_id = _next_id("neg")
+                _send({"type": "negotiate_protocol", "id": neg_id, "protocolVersion": 2})
+                _wait_resp(neg_id, "negotiate_protocol", 5.0)
+            else:
+                pending.append(first_ev)
+
+        st_id = _next_id("state")
+        _send({"type": "get_state", "id": st_id})
+        st_resp = _wait_resp(st_id, "get_state", 10.0)
+        st_data = (st_resp or {}).get("data") if isinstance((st_resp or {}).get("data"), dict) else {}
+        got_sid = st_data.get("sessionId")
+        got_sfile = st_data.get("sessionFile")
+        if resume and got_sid and str(got_sid) != str(resume):
+            state_data.update({
+                "state": "failed",
+                "reason": f"sessionId mismatch on resume: expected {resume}, got {got_sid}",
+                "finishedAt": now(),
+                "updatedAt": now(),
+            })
+            _omp_write_json_atomic(state_path, state_data)
+            return 1
+        if got_sid:
+            state_data["sessionId"] = str(got_sid)
+        if got_sfile:
+            state_data["sessionFile"] = str(got_sfile)
+        state_data.update({"heartbeatAt": now(), "updatedAt": now()})
+        _omp_write_json_atomic(state_path, state_data)
+
+        _send({"type": "prompt", "id": _next_id("prompt"), "message": prompt_text})
+
+        prompt_done = False
+        prompt_status = None
+        session_settled = None
+        error_msg = None
+        abort_requested = False
+        aborted_by_cmd = False
+        post_abort_deadline: float | None = None
+        settle_deadline: float | None = None
+        last_hb = time.monotonic()
+
+        while True:
+            cmd_dir = att_dir / "commands"
+            if cmd_dir.is_dir():
+                for cfile in sorted((p for p in cmd_dir.iterdir() if p.is_file() and p.suffix == ".json"), key=lambda p: p.name):
+                    cdata = _omp_read_json(cfile)
+                    processed_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        shutil.move(str(cfile), str(processed_dir / cfile.name))
+                    except OSError:
+                        cfile.unlink(missing_ok=True)
+                    if cdata.get("command") == "abort" and not abort_requested:
+                        abort_requested = True
+                        aborted_by_cmd = True
+                        post_abort_deadline = time.monotonic() + 4.0
+                        try:
+                            _send({"type": "abort", "id": _next_id("abort")})
+                        except OSError:
+                            pass
+
+            ev = _read_ev(0.05, use_pending=True)
+            cur_t = time.monotonic()
+            if ev is not None:
+                etype = ev.get("type")
+                if etype == "response" and ev.get("command") == "prompt" and ev.get("success") is False:
+                    prompt_done = True
+                    prompt_status = "error"
+                    error_msg = str(ev.get("error") or "RPC prompt rejected")
+                    break
+                if etype == "error":
+                    error_msg = str(ev.get("error") or ev.get("message") or "RPC error")
+                    if ev.get("fatal") is True:
+                        prompt_done = True
+                        prompt_status = "error"
+                        break
+                elif etype == "prompt_result":
+                    prompt_done = True
+                    prompt_status = str(ev.get("status") or "")
+                    if "sessionSettled" in ev:
+                        session_settled = bool(ev.get("sessionSettled"))
+                    if prompt_status == "error":
+                        error_msg = str(ev.get("error") or "prompt_result error")
+                        break
+                    if session_settled is True:
+                        break
+                    settle_deadline = cur_t + 5.0
+                elif etype == "session_settled":
+                    session_settled = True
+                    if not prompt_done:
+                        prompt_done = True
+                        prompt_status = prompt_status or "completed"
+                    break
+            elif eof:
+                if not prompt_done:
+                    error_msg = error_msg or "Unexpected EOF before prompt_result"
+                break
+
+            if prompt_done and settle_deadline is not None and cur_t >= settle_deadline:
+                break
+            if abort_requested and post_abort_deadline is not None and cur_t >= post_abort_deadline:
+                forced_kill = True
+                break
+            if (cur_t - last_hb) >= OMP_HEARTBEAT_SEC:
+                last_hb = cur_t
+                cur = _omp_read_json(state_path)
+                cur.update({"heartbeatAt": now(), "updatedAt": now()})
+                _omp_write_json_atomic(state_path, cur)
+
+        last_text = ""
+        if not eof and not forced_kill:
+            try:
+                lt_id = _next_id("last")
+                _send({"type": "get_last_assistant_text", "id": lt_id})
+                lt_resp = _wait_resp(lt_id, "get_last_assistant_text", 3.0)
+                lt_data = (lt_resp or {}).get("data") if isinstance((lt_resp or {}).get("data"), dict) else {}
+                if isinstance(lt_data.get("text"), str):
+                    last_text = lt_data["text"]
+            except OSError:
+                pass
+            try:
+                fs_id = _next_id("state")
+                _send({"type": "get_state", "id": fs_id})
+                fs_resp = _wait_resp(fs_id, "get_state", 3.0)
+                fs_data = (fs_resp or {}).get("data") if isinstance((fs_resp or {}).get("data"), dict) else {}
+                if fs_data.get("sessionId"):
+                    state_data["sessionId"] = str(fs_data["sessionId"])
+                if fs_data.get("sessionFile"):
+                    state_data["sessionFile"] = str(fs_data["sessionFile"])
+                if fs_data.get("isSettled") is True and session_settled is None:
+                    session_settled = True
+            except OSError:
+                pass
+
+        if forced_kill:
+            _omp_kill_tree(proc.pid)
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        rc = proc.wait(timeout=3.0) if not forced_kill else (proc.poll() if proc.poll() is not None else -1)
+        (att_dir / "last.txt").write_text(last_text, encoding="utf-8")
+
+        cur = _omp_read_json(state_path)
+        if aborted_by_cmd or prompt_status == "aborted":
+            final_state, reason = "cancelled", "turn aborted"
+        elif prompt_status == "error" or not prompt_done:
+            final_state, reason = "failed", error_msg or f"RPC turn failed (rc={rc})"
+        elif cur.get("state") == "blocked":
+            final_state, reason = "blocked", str(cur.get("reason") or "blocked")
+        else:
+            final_state, reason = "checking", "turn completed"
+
+        state_data.update({
+            "state": final_state,
+            "reason": reason,
+            "isSettled": bool(session_settled),
+            "phase": "settled" if session_settled else "yielded",
+            "promptStatus": prompt_status,
+            "degraded": forced_kill,
+            "finishedAt": now(),
+            "heartbeatAt": now(),
+            "updatedAt": now(),
+            "returncode": rc,
+        })
+        _omp_write_json_atomic(state_path, state_data)
+        return 0 if final_state in ("checking", "cancelled") else 1
+    except Exception as exc:
+        err_state = _omp_read_json(state_path)
+        err_state.update({"state": "failed", "reason": str(exc), "finishedAt": now(), "updatedAt": now()})
+        _omp_write_json_atomic(state_path, err_state)
+        return 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            _omp_kill_tree(proc.pid)
+        if stderr_fh is not None:
+            try:
+                stderr_fh.close()
+            except OSError:
+                pass
+        _omp_release_lock(att_dir, expected_pid=my_pid)
+
+
+def _omp_spawn(root: Path, data: dict, stage: dict, att_dir: Path, prompt_text: str, *,
+               profile: str = OMP_DEFAULT_PROFILE, resume: str | None = None,
+               omp_args: list[str] | None = None, attempt_num: int = 1) -> dict:
+    att_dir.mkdir(parents=True, exist_ok=True)
+    (att_dir / "commands").mkdir(parents=True, exist_ok=True)
+    (att_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    ignore = root / ".autopilot" / ".gitignore"
+    have = ignore.read_text(encoding="utf-8").splitlines() if ignore.exists() else []
+    if "program-runs/" not in have:
+        ignore.write_text("\n".join(have + ["program-runs/"]) + "\n", encoding="utf-8")
+
+    _omp_acquire_lock(att_dir)
+    try:
+        (att_dir / "prompt.txt").write_text(prompt_text, encoding="utf-8")
+        rules_text = OMP_RULES.replace("{program_py}", Path(__file__).resolve().as_posix()).replace("{stage}", stage["id"])
+        rules_file = att_dir / "OMP_RULES.md"
+        rules_file.write_text(rules_text, encoding="utf-8")
+
+        spawned_at = now()
+        meta = {
+            "spawnedAt": spawned_at,
+            "programId": data.get("goal") or root.name,
+            "stageId": stage["id"],
+            "attempt": attempt_num,
+            "profile": profile,
+            "projectDir": str(root),
+            "mode": "resume" if resume else "start",
+        }
+        if resume:
+            meta["resume"] = resume
+        _omp_write_json_atomic(att_dir / "attempt.json", meta)
+        _omp_write_json_atomic(att_dir / "state.json", {
+            "state": "pending",
+            "sessionId": resume,
+            "isSettled": False,
+            "updatedAt": spawned_at,
+            "reason": "spawning supervisor",
+        })
+
+        argv = [
+            sys.executable, str(Path(__file__).resolve()), "--project", str(root),
+            "_omp-supervisor", "--project", str(root), "--stage", stage["id"],
+            "--attempt-dir", str(att_dir), "--profile", profile,
+            "--prompt-file", str(att_dir / "prompt.txt"), "--rules-file", str(rules_file),
+        ]
+        if resume:
+            argv.append(f"--resume={resume}")
+        for arg in (omp_args or []):
+            argv.append(f"--omp-arg={arg}")
+
+        flags = (0x00000008 | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+        with open(att_dir / "supervisor.log", "ab") as slog:
+            proc = subprocess.Popen(
+                argv, cwd=str(root), stdin=subprocess.DEVNULL, stdout=slog, stderr=slog,
+                creationflags=flags, start_new_session=os.name != "nt",
+            )
+        if proc.poll() is None:
+            _omp_write_json_atomic(att_dir / "attempt.lock", {"pid": proc.pid, "acquiredAt": spawned_at})
+        else:
+            _omp_release_lock(att_dir, expected_pid=os.getpid())
+        try:
+            rel_dir = att_dir.relative_to(root).as_posix()
+        except ValueError:
+            rel_dir = str(att_dir)
+        return {
+            "attempt": attempt_num,
+            "attemptDir": rel_dir,
+            "spawnedAt": spawned_at,
+            "supervisorPid": proc.pid,
+            "sessionId": resume,
+            "sessionFile": None,
+            "mode": "resume" if resume else "start",
+        }
+    except BaseException:
+        _omp_release_lock(att_dir, expected_pid=os.getpid())
+        raise
+
+
+def cmd_omp_run(root: Path, sid: str, omp_args: list[str] | None = None,
+                attempt_dir: Path | None = None, profile: str = OMP_DEFAULT_PROFILE,
+                skip_preflight: bool = False) -> str:
+    """Запускает detached supervisor для этапа в приводе `omp`."""
+    _ = skip_preflight
+    data = load(root)
+    stage = stage_of(data, sid)
+    if stage["status"] not in ACTIVE:
+        raise ProgramError(f"этап {sid} не начат — сначала `start {sid}`")
+    omp_command()
+    omp_meta = stage.setdefault("omp", {"attempts": [], "sessionId": None, "ompArgs": []})
+    attempts = omp_meta.setdefault("attempts", [])
+    if attempts and pid_alive(attempts[-1].get("supervisorPid")):
+        raise ProgramError(f"прогон этапа {sid} уже идёт (pid {attempts[-1]['supervisorPid']}) — `omp-status {sid}`")
+
+    att_num = len(attempts) + 1
+    att_dir = Path(attempt_dir) if attempt_dir is not None else (root / ".autopilot" / "program-runs" / f"{sid}-{att_num:02d}")
+    omp_meta["ompArgs"] = list(omp_args) if omp_args else list(omp_meta.get("ompArgs") or [])
+    omp_meta["profile"] = profile or omp_meta.get("profile") or OMP_DEFAULT_PROFILE
+
+    att = _omp_spawn(
+        root, data, stage, att_dir, omp_stage_prompt(data, stage),
+        profile=omp_meta["profile"], omp_args=omp_meta["ompArgs"], attempt_num=att_num,
+    )
+    attempts.append(att)
+    stage["sessionId"] = f"omp-rpc:{att['supervisorPid']}"
+    save(root, data)
+    return f"этап {sid}: omp запущен (pid {att['supervisorPid']}), попытка — {att['attemptDir']}"
+
+
+def cmd_omp_status(root: Path, sid: str | None) -> dict:
+    """Статус попытки `omp` с разбором D4b при мёртвом supervisorPid в окне запуска."""
+    data = load(root)
+    stage = stage_of(data, sid) if sid else active_stage(data)
+    if stage is None or not (stage.get("omp") or {}).get("attempts"):
+        raise ProgramError("нет этапа с запуском omp — сначала `omp-run <ID>`")
+
+    omp_meta = stage["omp"]
+    att = omp_meta["attempts"][-1]
+    att_dir = _omp_attempt_path(root, att)
+    meta = _omp_read_json(att_dir / "attempt.json")
+    state_data = _omp_read_json(att_dir / "state.json")
+    events = _omp_read_events(att_dir / "events.jsonl")
+    ev_sid, ev_sfile, ev_settled, last_event = _omp_extract_from_events(events)
+
+    sup_pid = state_data.get("supervisorPid") or att.get("supervisorPid") or meta.get("supervisorPid")
+    alive = pid_alive(sup_pid)
+    session_id = state_data.get("sessionId") or ev_sid or att.get("sessionId") or omp_meta.get("sessionId")
+    session_file = state_data.get("sessionFile") or ev_sfile or att.get("sessionFile")
+    is_settled = bool(state_data.get("isSettled") or ev_settled)
+    cur_state = state_data.get("state")
+    reason = state_data.get("reason")
+    profile = meta.get("profile") or omp_meta.get("profile") or OMP_DEFAULT_PROFILE
+
+    # D4b: supervisor мёртв, а попытка не завершилась штатно -> сверяем sessionId и lease без автоперезапуска
+    if not alive and not is_settled and cur_state in (None, "pending", "running"):
+        if not session_id:
+            scanned_sid, scanned_file = _omp_scan_sessions_after_spawn(att_dir / "sessions", meta.get("spawnedAt") or att.get("spawnedAt"))
+            if scanned_sid:
+                session_id = scanned_sid
+            if scanned_file and not session_file:
+                session_file = scanned_file
+        if not session_id:
+            cur_state = "blocked"
+            reason = OMP_D4B_UNCERTAIN
+            state_data.update({"state": "blocked", "reason": reason, "leaseStatus": "no_session", "updatedAt": now()})
+            _omp_write_json_atomic(att_dir / "state.json", state_data)
+            process = "blocked"
+        else:
+            lease = _omp_query_lease(str(session_id), profile=profile, cwd=root)
+            state_data["sessionId"] = str(session_id)
+            if session_file:
+                state_data["sessionFile"] = str(session_file)
+            state_data["leaseStatus"] = lease
+            state_data["updatedAt"] = now()
+            if lease == "held":
+                cur_state, process = "running", "running"
+                reason = f"session {session_id} lease is held"
+            elif lease == "unknown":
+                cur_state, process = "blocked", "blocked"
+                reason = f"{OMP_D4B_UNCERTAIN} (sessionId={session_id}, lease=unknown)"
+            else:
+                cur_state, process = "checking", "exited"
+                reason = f"previous run exited (sessionId={session_id}, lease=free)"
+            state_data.update({"state": cur_state, "reason": reason})
+            _omp_write_json_atomic(att_dir / "state.json", state_data)
+    else:
+        process = "running" if alive else ("blocked" if cur_state == "blocked" else "exited")
+
+    changed = False
+    if session_id and att.get("sessionId") != session_id:
+        att["sessionId"] = session_id
+        changed = True
+    if session_id and omp_meta.get("sessionId") != session_id:
+        omp_meta["sessionId"] = session_id
+        changed = True
+    if session_file and att.get("sessionFile") != session_file:
+        att["sessionFile"] = session_file
+        changed = True
+    if session_id and str(stage.get("sessionId") or "").startswith("omp-"):
+        bound_sid = f"omp-session:{session_id}"
+        if stage.get("sessionId") != bound_sid:
+            stage["sessionId"] = bound_sid
+            changed = True
+    if changed:
+        save(root, data)
+
+    last_file = att_dir / "last.txt"
+    last_msg = last_file.read_text(encoding="utf-8", errors="replace").strip() if last_file.is_file() else None
+    return {
+        "stage": stage["id"],
+        "attempt": att.get("attempt", 1),
+        "attemptDir": att["attemptDir"],
+        "process": process,
+        "state": cur_state or process,
+        "pid": sup_pid,
+        "sessionId": session_id,
+        "sessionFile": session_file,
+        "lastEvent": last_event,
+        "lastMessage": last_msg,
+        "reason": reason,
+        "check": evaluate(root, data, stage, with_gate=False) if process == "exited" else None,
+        "jobs": job_states(data),
+        "log": (att_dir / "supervisor.log").as_posix(),
+    }
+
+
+def cmd_omp_answer(root: Path, sid: str, text: str, answer_id: str | None = None) -> dict:
+    """Возобновляет этап `omp` через `--resume <sessionId>` с дедупликацией `answers.jsonl` (D4a)."""
+    data = load(root)
+    stage = stage_of(data, sid)
+    omp_meta = stage.get("omp") or {}
+    attempts = omp_meta.get("attempts") or []
+    if not attempts:
+        raise ProgramError(f"у этапа {sid} не было запуска omp — `omp-run {sid}`")
+    last_att = attempts[-1]
+    att_dir = _omp_attempt_path(root, last_att)
+
+    clean_id = str(answer_id).strip() if answer_id else None
+    answers_file = att_dir / "answers.jsonl"
+    if clean_id and answers_file.is_file():
+        for line in answers_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("answerId") == clean_id:
+                return {"ok": True, "duplicate": True, "ignored": True, "answerId": clean_id,
+                        "stage": sid, "attempt": last_att.get("attempt", 1)}
+
+    if pid_alive(last_att.get("supervisorPid")):
+        raise ProgramError(f"прогон этапа {sid} ещё идёт — ответ отправляется, когда он закончит ход")
+    lock_pid = _omp_lock_pid(att_dir / "attempt.lock")
+    if lock_pid is not None and pid_alive(lock_pid):
+        raise ProgramError(f"попытка этапа {sid} ещё выполняется (attempt.lock, pid {lock_pid})")
+
+    events = _omp_read_events(att_dir / "events.jsonl")
+    ev_sid, _, _, _ = _omp_extract_from_events(events)
+    state_data = _omp_read_json(att_dir / "state.json")
+    session_id = omp_meta.get("sessionId") or last_att.get("sessionId") or state_data.get("sessionId") or ev_sid
+    if not session_id:
+        session_id, _ = _omp_scan_sessions_after_spawn(att_dir / "sessions", last_att.get("spawnedAt"))
+    if not session_id:
+        raise ProgramError(f"нет sessionId у прогона этапа {sid} — см. {att_dir}")
+
+    omp_command()
+    effective_id = clean_id or f"ans-{int(time.time() * 1000)}"
+    with open(answers_file, "a", encoding="utf-8", newline="\n") as afh:
+        afh.write(json.dumps({"answerId": effective_id, "text": text, "at": now()}, ensure_ascii=False) + "\n")
+
+    profile = omp_meta.get("profile") or OMP_DEFAULT_PROFILE
+    att_num = len(attempts) + 1
+    new_att = _omp_spawn(
+        root, data, stage, att_dir, text,
+        profile=profile, resume=str(session_id), omp_args=omp_meta.get("ompArgs") or [], attempt_num=att_num,
+    )
+    attempts.append(new_att)
+    omp_meta["sessionId"] = str(session_id)
+    stage["sessionId"] = f"omp-rpc:{new_att['supervisorPid']}"
+    save(root, data)
+    return {"ok": True, "duplicate": False, "answerId": effective_id, "stage": sid,
+            "attempt": att_num, "pid": new_att["supervisorPid"], "sessionId": str(session_id)}
+
+
+def cmd_omp_cancel(root: Path, sid: str, timeout: float = 10.0) -> dict:
+    """Отменяет текущий ход `omp` через `commands/NNN-abort.json` или убивает дерево процессов по таймауту."""
+    data = load(root)
+    stage = stage_of(data, sid)
+    omp_meta = stage.get("omp") or {}
+    attempts = omp_meta.get("attempts") or []
+    if not attempts:
+        raise ProgramError(f"у этапа {sid} не было запуска omp")
+    att = attempts[-1]
+    att_dir = _omp_attempt_path(root, att)
+    cmd_dir = att_dir / "commands"
+    cmd_dir.mkdir(parents=True, exist_ok=True)
+    seq = len(list(cmd_dir.glob("*-abort.json"))) + 1
+    _omp_write_json_atomic(cmd_dir / f"{seq:03d}-abort.json", {"command": "abort", "reason": "omp-cancel", "at": now()})
+
+    def _collect_cancel_pids(st: dict) -> list[int]:
+        seen: list[int] = []
+        for raw in (st.get("ompPid"), st.get("supervisorPid"), att.get("supervisorPid")):
+            try:
+                pid = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+            except (TypeError, ValueError):
+                pid = 0
+            if pid > 0 and pid not in seen:
+                seen.append(pid)
+        return seen
+
+    state_data = _omp_read_json(att_dir / "state.json")
+    pids = _collect_cancel_pids(state_data)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    while time.monotonic() < deadline:
+        for pid in _collect_cancel_pids(_omp_read_json(att_dir / "state.json")):
+            if pid not in pids:
+                pids.append(pid)
+        if not any(pid_alive(pid) for pid in pids):
+            break
+        time.sleep(0.05)
+
+    for pid in _collect_cancel_pids(_omp_read_json(att_dir / "state.json")):
+        if pid not in pids:
+            pids.append(pid)
+
+    degraded = False
+    if any(pid_alive(pid) for pid in pids):
+        degraded = True
+        for pid in pids:
+            if pid_alive(pid):
+                _omp_kill_tree(pid)
+        cur = _omp_read_json(att_dir / "state.json")
+        cur.update({
+            "state": "cancelled",
+            "degraded": True,
+            "reason": "forced kill on cancel timeout",
+            "finishedAt": now(),
+            "updatedAt": now(),
+        })
+        _omp_write_json_atomic(att_dir / "state.json", cur)
+        _omp_release_lock(att_dir)
+
+    return {"stage": sid, "cancelled": True, "method": "killed" if degraded else "graceful", "degraded": degraded}
+
+
+def _omp_watch_decide(root: Path, data: dict, stage: dict, item: dict) -> dict:
+    """Сторож для активного этапа `omp`: читает статус попытки и `job_states`, не будит через Claude и не принимает этап."""
+    sid = stage["id"]
+    jobs = job_states(data)
+    attempts = (stage.get("omp") or {}).get("attempts") or []
+    if not attempts:
+        return {**item, "stage": sid, "sessionId": stage.get("sessionId"), "jobs": jobs,
+                "note": f"этап {sid} (OMP): попытка ещё не запущена (`omp-run {sid}`)"}
+    status = cmd_omp_status(root, sid)
+    state = status.get("state")
+    process = status.get("process")
+    reason = status.get("reason") or ""
+    att_dir = _omp_attempt_path(root, attempts[-1])
+    st_json = _omp_read_json(att_dir / "state.json")
+    hb_min = _minutes_since(st_json.get("heartbeatAt") or st_json.get("updatedAt"))
+    dead_jobs = [j for j in jobs if j.get("state") in ("dead", "expired")]
+
+    if process == "blocked" or state == "blocked":
+        return {**item, "action": "notify_owner", "stage": sid, "sessionId": stage.get("sessionId"),
+                "message": f"Этап {sid} OMP заблокирован: {reason}",
+                "note": f"этап {sid} (OMP): blocked — {reason}", "omp": status, "jobs": jobs}
+    if state == "waiting_owner":
+        return {**item, "action": "notify_owner", "stage": sid, "sessionId": stage.get("sessionId"),
+                "message": f"Этап {sid} OMP ждёт владельца: {reason}",
+                "note": f"этап {sid} (OMP): waiting_owner — {reason}", "omp": status, "jobs": jobs}
+    if process == "exited":
+        return {**item, "action": "none", "stage": sid, "sessionId": stage.get("sessionId"),
+                "note": f"этап {sid} (OMP): попытка завершена ({state}) — требуется `program.py check {sid}`",
+                "omp": status, "jobs": jobs}
+    if dead_jobs or (hb_min is not None and hb_min * 60 >= OMP_IDLE_WATCH_SEC):
+        return {**item, "action": "notify_owner", "stage": sid, "sessionId": stage.get("sessionId"),
+                "message": f"Этап {sid} OMP простаивает или долгая работа остановилась",
+                "note": f"этап {sid} (OMP): idle/job остановка", "omp": status, "jobs": jobs}
+    return {**item, "action": "none", "stage": sid, "sessionId": stage.get("sessionId"),
+            "note": f"этап {sid} (OMP): выполняется (pid {status.get('pid')})", "omp": status, "jobs": jobs}
+
+
+def verify_omp_stage(root: Path, data: dict, stage: dict, allow_no_tests: bool = False) -> tuple[bool | None, str]:
+    """Интеграция `omp_pilot.verify` в `program.py check`: при настроенной внешней политике проверяет `(program, stage, attempt, HEAD)`;
+    без внешней политики выполняет штатный `run_gate`."""
+    proj_token = re.sub(r"[^A-Za-z0-9._-]+", "_", root.name).strip("._-") or "project"
+    program_name = os.environ.get("OMP_PILOT_PROGRAM") or proj_token
+    pilot_root = Path(os.environ.get("OMP_PILOT_ROOT") or r"C:\omp-pilot")
+    policy_file = pilot_root / "state" / "policy" / f"{proj_token}.toml"
+    verify_cmd = os.environ.get("OMP_PILOT_VERIFY_CMD")
+    verify_env = os.environ.get("OMP_PILOT_VERIFY") == "1"
+
+    if not verify_cmd and not verify_env and not policy_file.is_file():
+        return run_gate(root, allow_no_tests=allow_no_tests)
+
+    attempts = (stage.get("omp") or {}).get("attempts") or []
+    attempt_num = int((attempts[-1].get("attempt") if attempts else None) or 1)
+    att_dir = _omp_attempt_path(root, attempts[-1]) if attempts else None
+    head = head_commit(root)
+
+    if verify_cmd:
+        cmd = [sys.executable, verify_cmd] if verify_cmd.lower().endswith(".py") else [verify_cmd]
+        args = ["run", "--repo", str(root), "--program", program_name, "--stage", stage["id"],
+                "--attempt", str(attempt_num), "--project", proj_token, "--json"]
+        if att_dir is not None:
+            args.extend(["--attempt-dir", str(att_dir)])
+        v_kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        out = subprocess.run([*cmd, *args], cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", **v_kw)
+        try:
+            payload = json.loads((out.stdout or "{}").strip() or "{}")
+        except ValueError:
+            return False, (out.stdout + out.stderr)[-GATE_TAIL:]
+        if not isinstance(payload, dict):
+            detail = (out.stdout + out.stderr).strip()[-GATE_TAIL:]
+            return False, detail or f"некорректный ответ внешней приёмки: {type(payload).__name__}"
+        accepted = payload.get("accepted") is True
+        sha = payload.get("sha")
+        if accepted and bool(sha) and bool(head) and sha == head:
+            return True, str(payload.get("reason") or "verified")
+        return False, str(payload.get("reason") or "внешняя приёмка отклонила этап")
+
+    try:
+        from omp_pilot.verify.verdict import VerdictError, verify_run, verify_show
+    except ImportError:
+        return False, "внешняя политика приёмки включена, но модуль omp_pilot.verify недоступен"
+
+    try:
+        shown = verify_show(root, program_name, stage["id"], attempt_num, project=proj_token, root=pilot_root)
+    except VerdictError:
+        shown = None
+    if isinstance(shown, dict):
+        shown_sha = shown.get("sha")
+        if shown.get("accepted") is True and bool(shown_sha) and bool(head) and shown_sha == head:
+            return True, str(shown.get("reason") or "verified")
+        if shown.get("verdict") is not None or shown.get("accepted") is True:
+            return False, str(shown.get("reason") or "вердикт внешней приёмки красный или устарел")
+
+    try:
+        ran = verify_run(root, program_name, stage["id"], attempt_num, project=proj_token,
+                         attempt_dir=att_dir, root=pilot_root)
+    except Exception as exc:
+        return False, f"ошибка omp_pilot.verify: {exc}"
+    ran_sha = ran.get("sha") if isinstance(ran, dict) else None
+    if isinstance(ran, dict) and ran.get("accepted") is True and bool(ran_sha) and bool(head) and ran_sha == head:
+        return True, str(ran.get("reason") or "verified")
+    ran_reason = ran.get("reason") if isinstance(ran, dict) else None
+    return False, str(ran_reason or "внешняя приёмка отклонила этап")
 
 
 def cmd_prompt(root: Path, sid: str, manual: bool, after_signal: bool = False) -> str:
@@ -3007,7 +4376,7 @@ def codex_usage(home: Path | None = None) -> dict:
     return {"plan": {"status": "unavailable", "note": f"в {sessions} нет rate_limits — запустите любой ход в Codex"}}
 
 
-def cmd_limits(usage: dict, phase: str, root: Path | None = None) -> dict:
+def cmd_limits(usage: dict, phase: str, root: Path | None = None, omp: bool = False) -> dict:
     """Решение по лимитам из ответа get_usage: go / pause (новый этап не начинать) / insure (поставить задачу продолжения).
 
     phase: start — перед запуском этапа или между этапами; running — этап идёт.
@@ -3017,6 +4386,15 @@ def cmd_limits(usage: dict, phase: str, root: Path | None = None) -> dict:
     подтверждение пишется в program.json (`drive`) и правит привод в `orchestratorMachine`, если он был записан
     неверно, — сторож не примет своего оркестратора за чужой.
     """
+    if omp or (root is not None and drive_id(root=root) == "omp"):
+        return {
+            "decision": "go",
+            "limits": "not_applicable",
+            "drive": "omp",
+            "status": "not_applicable",
+            "note": "лимиты подписки не применяются (локальная модель Strata, привод omp, D71): пауз и задач "
+                    "продолжения нет; за ходом следит сторож и `omp-status`",
+        }
     plan = usage.get("plan") if isinstance(usage.get("plan"), dict) else usage
     if not isinstance(plan, dict) or plan.get("status") != "ok":
         status = (plan or {}).get("status")
@@ -3226,6 +4604,8 @@ def cmd_resume(root: Path, keep_wait: bool = False) -> str:
         if stage is not None and stage.get("sessionId"):
             if str(stage["sessionId"]).startswith("codex-exec:"):
                 lines.append(f"Этап {stage['id']} в Codex: `program.py codex-answer {stage['id']} \"{OWNER_RESUME_SIGNAL}\"`")
+            elif str(stage["sessionId"]).startswith("omp-"):
+                lines.append(f"Этап {stage['id']} в OMP: `program.py omp-answer {stage['id']} \"{OWNER_RESUME_SIGNAL}\"`")
             else:
                 lines.append(f"Сессии этапа {stage['id']} (`{stage['sessionId']}`) — `send_message`: «{OWNER_RESUME_SIGNAL}»")
     return "\n".join(lines)
@@ -3280,7 +4660,7 @@ def reserve_empty(data: dict) -> bool:
 
     В Antigravity этап — субагент чата оркестратора (D66), в Codex — `codex exec`: резерва чатов там нет.
     """
-    if data.get("drive") in ("agy", "codex"):
+    if data.get("drive") in ("agy", "codex", "omp"):
         return False
     return bool(next_pending(data)) and not (data.get("pool") or []) and not recyclable(data)
 
@@ -3982,6 +5362,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("plan-template")
     wat = sub.add_parser("watch")
     wat.add_argument("--json", action="store_true")
+    wat.add_argument("--notify", action="store_true", help="отправлять Windows-уведомление при notify_owner")
     sub.add_parser("watch-prompt")
     conf = sub.add_parser("confirm-owner")
     conf.add_argument("--absent", action="store_true",
@@ -4010,6 +5391,34 @@ def build_parser() -> argparse.ArgumentParser:
     aprompt = sub.add_parser("agy-prompt")  # D66: задание этапа для субагента Antigravity
     aprompt.add_argument("id")
     aprompt.add_argument("--answer", help="продолжение этапа: ответ владельца или причины ремонта")
+    sub.add_parser("agy-watch")  # D72: тик сторожа Antigravity
+    orun = sub.add_parser("omp-run")
+    orun.add_argument("id")
+    orun.add_argument("--omp-arg", action="append", default=[], help="дополнительный флаг запуска omp")
+    orun.add_argument("--attempt-dir", type=Path, default=None)
+    orun.add_argument("--profile", default=OMP_DEFAULT_PROFILE)
+    orun.add_argument("--skip-preflight", action="store_true")
+    ostat = sub.add_parser("omp-status")
+    ostat.add_argument("id", nargs="?")
+    oans = sub.add_parser("omp-answer")
+    oans.add_argument("id")
+    oans.add_argument("text")
+    oans.add_argument("--answer-id", default=None)
+    ocan = sub.add_parser("omp-cancel")
+    ocan.add_argument("id")
+    ocan.add_argument("--timeout", type=float, default=10.0)
+    oprompt = sub.add_parser("omp-prompt")
+    oprompt.add_argument("id")
+    oprompt.add_argument("--answer", default=None)
+    osup = sub.add_parser("_omp-supervisor")
+    osup.add_argument("--project", dest="sup_project", type=Path, required=True)
+    osup.add_argument("--stage", required=True)
+    osup.add_argument("--attempt-dir", type=Path, required=True)
+    osup.add_argument("--profile", default=OMP_DEFAULT_PROFILE)
+    osup.add_argument("--resume", default=None)
+    osup.add_argument("--prompt-file", type=Path, default=None)
+    osup.add_argument("--rules-file", type=Path, default=None)
+    osup.add_argument("--omp-arg", action="append", default=[])
     left = sub.add_parser("leftovers")
     left.add_argument("id")
     left.add_argument("--done", action="store_true")
@@ -4053,6 +5462,7 @@ def build_parser() -> argparse.ArgumentParser:
     source = limits.add_mutually_exclusive_group(required=True)
     source.add_argument("--usage", help="ответ get_usage (Claude Code): JSON-строка или путь к файлу")
     source.add_argument("--codex", action="store_true", help="лимиты Codex из файлов его сессий")
+    source.add_argument("--omp", action="store_true", help="лимиты OMP: локальная модель, не применимы")
     pause = sub.add_parser("pause")
     pause.add_argument("--until", help="ISO 8601 с поясом; обязателен для --reason limit, у owner/other только справочный")
     pause.add_argument("--window")
@@ -4132,8 +5542,9 @@ def ensure_project_shims(root: Path) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     _utf8_output()
     args = build_parser().parse_args(argv)
-    root = Path(os.path.abspath(args.project)) if args.project else find_project_root(Path.cwd())
-    if drive_id(root=root) == "agy":  # D66: команды оркестратора и этапа — изнутри проекта, Auto их не спрашивает
+    proj_override = getattr(args, "sup_project", None) or args.project
+    root = Path(os.path.abspath(proj_override)) if proj_override else find_project_root(Path.cwd())
+    if drive_id(root=root) in ("agy", "omp"):  # D66/D71: команды оркестратора и этапа — изнутри проекта, Auto/OMP их не спрашивают
         ensure_project_shims(root)
     try:
         if (args.command in ("track", "page", "check", "status") and program_path(root).exists()
@@ -4198,7 +5609,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "plan-load":
             print("\n".join(cmd_plan_load(root, args.file)))
         elif args.command == "watch":
-            results = cmd_watch()
+            results = cmd_watch(notify=args.notify)
             print(json.dumps(results, ensure_ascii=False, indent=2) if args.json else
                   "\n".join(f"{r.get('goal') or r['root']}: {r['action']} — {r.get('note')}" for r in results) or "программ нет")
         elif args.command == "watch-prompt":
@@ -4221,7 +5632,7 @@ def main(argv: list[str] | None = None) -> int:
                     usage = json.loads(raw)
                 except ValueError as error:
                     raise ProgramError(f"--usage: не JSON ({error})") from error
-            print(cmd_orchestrator(root, args.session, usage))
+            print(cmd_orchestrator(root, args.session, usage) + agy_watch_reminder(root))
         elif args.command == "codex-run":
             print(cmd_codex_run(root, args.id, args.exec_arg))
         elif args.command == "codex-status":
@@ -4234,6 +5645,24 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "agy-prompt":
             data = load(root)
             print(agy_stage_prompt(data, stage_of(data, args.id), args.answer), end="")
+        elif args.command == "agy-watch":
+            print(cmd_agy_watch(root))
+        elif args.command == "omp-run":
+            print(cmd_omp_run(root, args.id, args.omp_arg, args.attempt_dir, args.profile, args.skip_preflight))
+        elif args.command == "omp-status":
+            print(json.dumps(cmd_omp_status(root, args.id), ensure_ascii=False, indent=2))
+        elif args.command == "omp-answer":
+            print(json.dumps(cmd_omp_answer(root, args.id, args.text, args.answer_id), ensure_ascii=False, indent=2))
+        elif args.command == "omp-cancel":
+            print(json.dumps(cmd_omp_cancel(root, args.id, args.timeout), ensure_ascii=False, indent=2))
+        elif args.command == "omp-prompt":
+            data = load(root)
+            print(omp_stage_prompt(data, stage_of(data, args.id), args.answer), end="")
+        elif args.command == "_omp-supervisor":
+            return _omp_supervisor(
+                root, args.stage, args.attempt_dir, args.profile,
+                args.resume, args.prompt_file, args.rules_file, args.omp_arg,
+            )
         elif args.command == "leftovers":
             result = cmd_leftovers(root, args.id, args.done, args.note)
             print(result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2))
@@ -4246,7 +5675,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "answer":
             print(cmd_answer(root, args.id, args.answer, args.assumption))
         elif args.command == "start":
-            print(cmd_start(root, args.id, args.adopt))
+            print(cmd_start(root, args.id, args.adopt) + agy_watch_reminder(root))
         elif args.command == "bind":
             print(cmd_bind(root, args.id, args.session))
         elif args.command == "check":
@@ -4266,6 +5695,10 @@ def main(argv: list[str] | None = None) -> int:
             print(cmd_track(root))
             print(links_line(root))
         elif args.command == "limits":
+            if args.omp:
+                print(json.dumps(cmd_limits({"plan": {"status": "not_applicable"}}, args.phase, root, omp=True),
+                                 ensure_ascii=False, indent=2))
+                return 0
             if args.codex:
                 usage = codex_usage()
             else:

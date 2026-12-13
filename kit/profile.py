@@ -9,8 +9,8 @@ from kit import fsutil, upstream
 
 ROLES = ("executor", "reviewer-spec", "reviewer-craft", "final-reviewer")
 TIERS = ("strong", "balanced", "fast")
-EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max", "ultra")
-DRIVES = ("claude", "claude-gate", "codex")  # явная фиксация привода (T19.8, D48)
+EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+DRIVES = ("claude", "claude-gate", "codex", "omp")  # явная фиксация привода (T19.8, D48, D71)
 MODELS_FILE = Path(__file__).parent / "data" / "models.json"
 
 PRESETS: dict[str, dict[str, tuple[str, str]]] = {

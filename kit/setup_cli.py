@@ -16,9 +16,9 @@ def parse_role(spec: str) -> tuple[str, tuple[str, str]]:
 
 
 def render_table(prof: profile.Profile, models: dict) -> str:
-    """Таблица «роль → модель → усилие» для вендоров с заполненными уровнями (claude, codex, claude-gate)."""
+    """Таблица «роль → модель → усилие» для вендоров с заполненными уровнями (claude, codex, claude-gate, omp)."""
     rows = {}
-    for vendor in ("claude", "codex", "claude-gate"):
+    for vendor in ("claude", "codex", "claude-gate", "omp"):
         if models.get(vendor, {}).get("tiers"):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")

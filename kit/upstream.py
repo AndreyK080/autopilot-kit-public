@@ -36,6 +36,16 @@ def default_targets() -> list[Path]:
     return targets
 
 
+def omp_agent_dir() -> Path:
+    """Каталог agent профиля OMP `autopilot`: `<kit_home>/.omp/profiles/autopilot/agent`."""
+    return kit_home() / ".omp" / "profiles" / "autopilot" / "agent"
+
+
+def omp_targets(agent_dir: Path | None = None) -> list[Path]:
+    base = Path(agent_dir) if agent_dir else omp_agent_dir()
+    return [base / "skills" / "autopilot"]
+
+
 def _git(*args: str, cwd: Path | None = None) -> str:
     result = subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8"
@@ -71,7 +81,14 @@ def hash_tree(path: Path) -> dict[str, str]:
     return dict(sorted(hashes.items()))
 
 
-def write_lock(commit: str, files: dict[str, str], source: str = REPO_URL, path: Path | None = None) -> None:
+def write_lock(
+    commit: str,
+    files: dict[str, str],
+    source: str = REPO_URL,
+    path: Path | None = None,
+    vendor: str | None = None,
+    omp_agent_dir: Path | str | None = None,
+) -> None:
     target = Path(path) if path else lock_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     data = {
@@ -80,6 +97,10 @@ def write_lock(commit: str, files: dict[str, str], source: str = REPO_URL, path:
         "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files": files,
     }
+    if vendor:
+        data["vendor"] = vendor
+    if omp_agent_dir is not None:
+        data["omp_agent_dir"] = Path(omp_agent_dir).as_posix()
     target.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -189,6 +210,12 @@ def install_agy_stage_copy(src: Path) -> str | None:
     if not (kit_home() / ".gemini").is_dir():
         return None
     return install_stage_copy(src, agy_skills_dir() / STAGE_NAME)
+
+
+def install_omp_stage_copy(src: Path, agent_dir: Path | None = None) -> str:
+    """Копия `autopilot-stage` в каталоге навыков профиля OMP (`<omp_agent_dir>/skills/autopilot-stage`)."""
+    base = Path(agent_dir) if agent_dir else omp_agent_dir()
+    return install_stage_copy(src, base / "skills" / STAGE_NAME)
 
 
 def remove_stage_copy(target: Path | None = None) -> str | None:

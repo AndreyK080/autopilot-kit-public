@@ -47,7 +47,7 @@
 | Автообновление ядра (D42, T17.7) | задача приложения, проверка по понедельникам | нет задачи Codex; ядро общее, обновляется из Claude Code | нет: не требуется |
 | Пульт всех программ `kit dashboard` (D43) | локальная страница `127.0.0.1:8699`, читает `program.json` | та же страница; состояние `codex-run` берётся из `program.json`, живой процесс `codex-status` пульт не опрашивает | ≈ |
 | Страница дашборда программы не застывает (D44) | опрос по таймеру, плашка «нет связи», самообновление | та же страница | = |
-| Третий хост Antigravity (D36, D37, D64, D66) | — | — | нет: не относится к Claude Code и Codex; гейт `agy-stop`, роли `.agents/agents/`, навыки в `~/.gemini/config/skills/`; программа `/autopilot-program` — этап субагентом в чате оркестратора, без пауз по лимиту и сторожа (рецепт `docs/ANTIGRAVITY.md`) |
+| Третий хост Antigravity (D36, D37, D64, D66) | — | — | нет: не относится к Claude Code и Codex; гейт `agy-stop`, роли `.agents/agents/`, навыки в `~/.gemini/config/skills/`; программа `/autopilot-program` — этап субагентом в чате оркестратора, без пауз по лимиту; сторож — повторяющийся таймер App (D72; рецепт `docs/ANTIGRAVITY.md`) |
 | Долгая работа вне чата под наблюдением сторожа (D47) | `program.py job set`, сторож запускает probe раз в 15 мин, будит этап и напоминает владельцу; вышедший срок при несданном этапе — тоже сигнал (D50); `job set` из CLI проверяет пробу сразу | то же `job set` (правило в `CODEX_RULES`); оркестратор Codex видит `jobs` (в т. ч. `expired`) в `codex-status` при каждом пробуждении и возобновляет этап `codex-answer` (навык §9) | ≈: сторож у Claude, проверка при пробуждении у Codex |
 
 ## Привод «Claude Desktop Gate» (D48)
@@ -70,3 +70,22 @@
 | Задачи по расписанию и сессии | `~/.claude/scheduled-tasks`, сессии в домашнем каталоге | промпт задачи в `~/.claude/scheduled-tasks`, расписание и сессии — в профиле приложения: на каждый профиль сторож регистрируется заново | ≈ |
 | Проверка провайдера `doctor` | `ANTHROPIC_API_KEY` не задан | дополнительно: `ANTHROPIC_AUTH_TOKEN` + чужой `ANTHROPIC_BASE_URL` (в окружении или в `env` `~/.claude/settings.json`) = окружение привода (OK); API-ключи по-прежнему FAIL | ≈ |
 | Лимиты: контекст и режимы | по тарифу подписки | контекст 1 000 000, `permissionMode = auto`, fast mode выключен (`disabled_by_env`) — проверено 07.11.2026 | ≈ |
+
+## Привод «OMP» (D71)
+
+Четвёртый привод: CLI-агент OMP с локальной моделью `strata/qwen3.8-flash-next-iq3_s` по SSH-туннелю и отключённой памятью в этапах (`memory.backend: "off"`, решение D71).
+
+| Возможность | Claude Code | omp | Статус |
+|---|---|---|---|
+| Установка Autopilot и навыков kit | `~/.claude/skills` | `kit install --vendor omp`: `<omp_agent_dir>/skills/` (включая `autopilot-stage` и `autopilot-omp`) и `<kit_home>/.autopilot-kit/bin/` | ≈: изолированный стенд без `.claude`/`.gemini`/`.agents`/`.codex` |
+| Модель и усилие ролей субагентов | файлы агентов `~/.claude/agents/autopilot-*.md` | `.omp/agents/autopilot-*.md` (`model: "@default"`, `thinkingLevel: medium`, `blocking: true`); единая Qwen на все роли | ≈: единая модель вместо разных тиров |
+| Гейт перед «готово» | хук Stop `gate.py --hook claude-stop` | расширение `omp-gate/index.ts` (`session_stop` + `tool_call`) → `omp_gate_bridge.py` → `gate.py --hook omp-stop` + правило G4 для субагентов `task` | ≈: субагенты проверяются диспетчером и правилом G4 |
+| Настройка проекта `/autopilot-init` | шаблон + `.claude/settings.json` | `templates/omp/` (`drive = "omp"`, `AGENTS.md`, `.omp/`) и `.omp/` в остальных шаблонах | = |
+| Запуск прогона этапа без человека | новая сессия + копия `autopilot-stage` (D19) | `program.py omp-run <ID>`: detached `_omp-supervisor` + `omp --mode rpc` (D4a/D4b) | ≈: RPC-подпроцесс под надзором `program.py` |
+| Вопрос этапа владельцу и ответ | `state.js` waiting → вопрос в чате оркестратора → `SendMessage` | `omp-status` → вопрос в чате оркестратора → `program.py omp-answer <ID> "<текст>"` (`--resume`) | ≈: возобновление сессии через `--resume` |
+| Отмена зависшего/активного этапа | остановка сессии в приложении | `program.py omp-cancel <ID>`: RPC `abort` → `session_settled`, по таймауту дерево процессов | ≈: протокольная отмена с запасным завершением |
+| Чтение лимитов подписки | `get_usage` → окна 5 ч/неделя → pause/insure | не применяются (`limits = not_applicable`); вместо лимитов — предстартовая проверка соседа и Strata | нет: лимиты подписки не применяются |
+| Проверка сдачи этапа | `program.py check` (гейт проекта) | `program.py check` через `verify_omp_stage` (`omp_pilot.verify` или fallback на `gate.py`) | ≈: внешняя приёмка при включённой политике |
+| Диагностика окружения (`kit doctor`) | проверка `claude`, ключей, навыков | дополнительно `omp --version`, `memory.backend: "off"`, расширение `omp-gate`, опционально Strata (`/health`) и изоляция | = |
+| Дашборд программы | боковая панель приложения | страница `127.0.0.1` из `program.py`, ссылки в сообщениях и `kit dashboard` | ≈: панели приложения нет, ссылки и браузер |
+

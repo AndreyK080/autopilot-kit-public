@@ -23,7 +23,16 @@ CODEX_ENV = {"CODEX_THREAD_ID": "thread-1"}
 def isolated_env(tmp_path, monkeypatch):
     """Ни настоящего домашнего каталога, ни окружения приложения: detection-тесты детерминированы."""
     monkeypatch.setenv("AUTOPILOT_KIT_HOME", str(tmp_path / "kit-home"))
-    for name in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX_THREAD_ID", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
+    for name in (
+        "AUTOPILOT_DRIVE",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_AGENT",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 

@@ -13,5 +13,14 @@
     "efforts": ["low", "medium", "high", "xhigh", "max"],
     "gateway": {"opus": "qwen3.8-max", "sonnet": "qwen3.8-flash", "haiku": "qwen3.6-flash"},
     "note": "Привод Claude Desktop Gate (D48): приложение Claude Desktop 3p с гейтвеем организации (token-plan). Файлы агентов пишут те же псевдонимы opus/sonnet/haiku — гейтвей сам отображает их в свои модели (по ANTHROPIC_DEFAULT_*_MODEL в ~/.claude/settings.json; живая проверка 07.11.2026: executor на sonnet оказался на qwen3.8-flash). Поле gateway — справочное; пресет desktop-gate держит исполнителя на сильной модели, потому что средней модели у гейтвея нет."
+  },
+  "omp": {
+    "tiers": {
+      "strong": "strata/qwen3.8-flash-next-iq3_s",
+      "balanced": "strata/qwen3.8-flash-next-iq3_s",
+      "fast": "strata/qwen3.8-flash-next-iq3_s"
+    },
+    "efforts": ["minimal", "low", "medium", "high"],
+    "note": "Привод OMP (D71): локальная Qwen через Strata (доступ по SSH-туннелю). Все роли работают на одной модели; усилия minimal..high. Внешняя память отключена (memory.backend = \"off\")."
   }
 }
